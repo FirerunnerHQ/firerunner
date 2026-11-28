@@ -208,6 +208,34 @@ func TestIdleWriterReportsACutOnce(t *testing.T) {
 	}
 }
 
+// A response written with Write, not ReadFrom, that the client stops reading
+// is cut too: each Write sets the deadline.
+func TestIdleWriterCutsAnUnreadWrite(t *testing.T) {
+	cut := make(chan bool, 1)
+	ts := smallBufferServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		cuts := 0
+		iw := &idleWriter{ResponseWriter: w, rc: http.NewResponseController(w), idle: 200 * time.Millisecond, cut: func() { cuts++ }}
+		buf := make([]byte, 64<<10)
+		for range 128 { // 8 MiB, far beyond both socket buffers
+			if _, err := iw.Write(buf); err != nil {
+				break
+			}
+		}
+		cut <- cuts == 1
+	}))
+	defer ts.Close()
+	resp, err := smallBufferClient().Get(ts.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	time.Sleep(time.Second) // the client reads nothing for this long
+	_, _ = io.Copy(io.Discard, resp.Body)
+	if !<-cut {
+		t.Fatal("an unread response written with Write was not cut")
+	}
+}
+
 // Once the body is read, the bound is gone: a handler that keeps working
 // past it, such as committing a block list, keeps its context. idleBody
 // relies on net/http clearing the read deadline when it starts its
@@ -363,8 +391,16 @@ func readPaced(body io.Reader, chunk int, gap time.Duration) (int, error) {
 
 // A download the client stops reading ends after the idle bound; one it keeps
 // reading slowly, for longer than the bound in all, does not.
+//
+// The steady reader takes each 64 KiB chunk in one read and a 10 ms gap, so
+// only a stall of nearly the whole bound on one chunk cuts it: with
+// production's 1 MiB chunk, 16 paced reads filled 80% of the bound, and a
+// loaded host cut it (#347).
 func TestDownloadIdleBound(t *testing.T) {
-	const size = 8 << 20
+	const (
+		size  = 8 << 20
+		bound = 300 * time.Millisecond
+	)
 	for _, tc := range []struct {
 		name     string
 		stall    time.Duration // before reading at all
@@ -379,7 +415,8 @@ func TestDownloadIdleBound(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			s.SetBodyIdle(200 * time.Millisecond)
+			s.SetBodyIdle(bound)
+			s.bodyChunk = 64 << 10
 			ts := smallBufferServer(s)
 			defer ts.Close()
 			url := bigEntryURL(t, ts.URL, size)
@@ -389,9 +426,13 @@ func TestDownloadIdleBound(t *testing.T) {
 			}
 			defer resp.Body.Close()
 			time.Sleep(tc.stall) // the client reads nothing for this long
+			start := time.Now()
 			got, err := readPaced(resp.Body, 64<<10, tc.gap)
 			if done := got == size && err == nil; done != tc.complete {
 				t.Fatalf("read %d of %d bytes, err %v; want complete %v", got, size, err, tc.complete)
+			}
+			if took := time.Since(start); tc.complete && took < 2*bound {
+				t.Fatalf("read the download in %v, under twice the bound, so this proves nothing", took)
 			}
 			// The server counts a cut before it closes the connection the
 			// client just saw end.
