@@ -168,6 +168,10 @@ type Server struct {
 	artifactRPCs    atomic.Uint64
 	artifactErrors  atomic.Uint64
 
+	// bodyChunk overrides idleChunk for tests (0 = idleChunk), so one can
+	// read slowly in all yet fast per chunk; set before serving.
+	bodyChunk int64
+
 	// Transfers the idle bound cut, by direction, the latest's time (unix
 	// nanoseconds, 0 before the first) and the spacing of their warnings.
 	idleCutRequests, idleCutResponses atomic.Uint64
@@ -364,7 +368,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// the response, so the last write's deadline also bounds that flush
 		// and never reaches the connection's next request
 		// (TestDownloadIdleBoundEndsWithTheRequest).
-		w = &idleWriter{ResponseWriter: w, rc: rc, idle: time.Duration(idle),
+		w = &idleWriter{ResponseWriter: w, rc: rc, idle: time.Duration(idle), chunk: s.bodyChunk,
 			cut: func() { s.idleCut(cutResponse, r, time.Duration(idle)) }}
 	}
 	s.mux.ServeHTTP(w, r)
@@ -378,10 +382,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // unread is not counted.
 type idleWriter struct {
 	http.ResponseWriter
-	rc   *http.ResponseController
-	idle time.Duration
-	cut  func() // called once, when a write runs past the deadline; may be nil
-	was  bool   // cut has been called
+	rc    *http.ResponseController
+	idle  time.Duration
+	chunk int64  // ReadFrom's bytes per deadline; 0 = idleChunk
+	cut   func() // called once, when a write runs past the deadline; may be nil
+	was   bool   // cut has been called
 }
 
 func (w *idleWriter) Write(p []byte) (int, error) {
@@ -425,7 +430,10 @@ func (w *idleWriter) ReadFrom(src io.Reader) (int64, error) {
 	}
 	var total int64
 	for limit != 0 {
-		want := int64(idleChunk)
+		want := w.chunk
+		if want <= 0 {
+			want = idleChunk
+		}
 		if limit > 0 {
 			want = min(want, limit)
 		}

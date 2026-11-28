@@ -208,6 +208,34 @@ func TestIdleWriterReportsACutOnce(t *testing.T) {
 	}
 }
 
+// A response written with Write, not ReadFrom, that the client stops reading
+// is cut too: Write sets the deadline.
+func TestIdleWriterCutsAnUnreadWrite(t *testing.T) {
+	cut := make(chan bool, 1)
+	ts := smallBufferServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		cuts := 0
+		iw := &idleWriter{ResponseWriter: w, rc: http.NewResponseController(w), idle: 200 * time.Millisecond, cut: func() { cuts++ }}
+		buf := make([]byte, 64<<10)
+		for range 128 { // 8 MiB, far beyond both socket buffers
+			if _, err := iw.Write(buf); err != nil {
+				break
+			}
+		}
+		cut <- cuts == 1
+	}))
+	defer ts.Close()
+	resp, err := smallBufferClient().Get(ts.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	time.Sleep(time.Second) // the client reads nothing for this long
+	_, _ = io.Copy(io.Discard, resp.Body)
+	if !<-cut {
+		t.Fatal("an unread response written with Write was not cut")
+	}
+}
+
 // Once the body is read, the bound is gone: a handler that keeps working
 // past it, such as committing a block list, keeps its context. idleBody
 // relies on net/http clearing the read deadline when it starts its
@@ -256,8 +284,14 @@ func TestBodyIdleDefault(t *testing.T) {
 	}
 }
 
-// smallBufferServer serves h with a 4 KiB send buffer on each connection, so
-// whether a response blocks does not depend on the host's TCP buffer sizes.
+// testSockBuf is the socket buffer the small-buffer helpers set. Setting it
+// turns off autotuning, so whether a response blocks does not depend on the
+// host. It stays at or above loopback's segment size: 4 KiB buffers stalled
+// single reads 70-250 ms on window updates and delayed ACKs (#347).
+const testSockBuf = 64 << 10
+
+// smallBufferServer serves h with a testSockBuf send buffer on each
+// connection.
 func smallBufferServer(h http.Handler) *httptest.Server {
 	ts := httptest.NewUnstartedServer(h)
 	ts.Listener = smallSendListener{ts.Listener}
@@ -270,7 +304,7 @@ type smallSendListener struct{ net.Listener }
 func (l smallSendListener) Accept() (net.Conn, error) {
 	c, err := l.Listener.Accept()
 	if tc, ok := c.(*net.TCPConn); ok {
-		_ = tc.SetWriteBuffer(4096)
+		_ = tc.SetWriteBuffer(testSockBuf)
 	}
 	return c, err
 }
@@ -322,12 +356,14 @@ func TestIdleWriterReadFromKeepsSendfile(t *testing.T) {
 	}
 }
 
-// smallBufferClient reads through a 4 KiB receive buffer, so a server writing
+// smallBufferClient reads through a testSockBuf receive buffer, so a server writing
 // a large body blocks on the socket soon after the client stops reading.
 func smallBufferClient() *http.Client {
 	d := &net.Dialer{Control: func(_, _ string, c syscall.RawConn) error {
 		var err error
-		_ = c.Control(func(fd uintptr) { err = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_RCVBUF, 4096) })
+		_ = c.Control(func(fd uintptr) {
+			err = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_RCVBUF, testSockBuf)
+		})
 		return err
 	}}
 	return &http.Client{Transport: &http.Transport{DialContext: d.DialContext}}
@@ -363,23 +399,33 @@ func readPaced(body io.Reader, chunk int, gap time.Duration) (int, error) {
 
 // A download the client stops reading ends after the idle bound; one it keeps
 // reading slowly, for longer than the bound in all, does not.
+//
+// The steady reader takes each 64 KiB chunk in one read and a gap of a 50th
+// of the bound, so only a stall of nearly the whole bound on one chunk cuts
+// it, while its 128 reads take over twice the bound. With production's 1 MiB
+// chunk, 16 paced reads filled 80% of a 200 ms bound, and a loaded host cut
+// it (#347).
 func TestDownloadIdleBound(t *testing.T) {
-	const size = 8 << 20
+	const (
+		size  = 8 << 20
+		bound = time.Second
+	)
 	for _, tc := range []struct {
 		name     string
 		stall    time.Duration // before reading at all
 		gap      time.Duration // between 64 KiB reads
 		complete bool
 	}{
-		{"stalled", time.Second, 0, false},
-		{"steady", 0, 10 * time.Millisecond, true},
+		{"stalled", 3 * bound, 0, false},
+		{"steady", 0, bound / 50, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, err := newAuthorizedStore(t.TempDir(), nil)
 			if err != nil {
 				t.Fatal(err)
 			}
-			s.SetBodyIdle(200 * time.Millisecond)
+			s.SetBodyIdle(bound)
+			s.bodyChunk = 64 << 10
 			ts := smallBufferServer(s)
 			defer ts.Close()
 			url := bigEntryURL(t, ts.URL, size)
