@@ -1134,6 +1134,28 @@ failed jobs** (or `gh run rerun RUN_ID --failed`), and it gets a new runner. The
 daemon's "job started" log line for the runner's name gives the job's
 `repository`, `runId` and `jobId`.
 
+**Re-running interrupted jobs.** With `--rerun-interrupted`
+(`FR_RERUN_INTERRUPTED`, off by default), firerunner does that re-run itself.
+GitHub re-runs a job only once its whole run has completed, so firerunner
+checks the run every minute, then every 5 minutes after half an hour, and
+gives up after 24 hours. On the run's latest attempt:
+
+- If one of the jobs a spot interruption failed is there, it re-runs that job.
+- If several are, and no other job failed, it re-runs the run's failed jobs.
+- It re-runs nothing in four cases, and says why in its log:
+  - someone has re-run the run already;
+  - the job did not fail;
+  - the run is at its third attempt, so a job that keeps landing on reclaimed
+    capacity does not loop;
+  - the run also failed on its own, beside several interrupted jobs. A
+    workflow's own failure is not firerunner's to re-run.
+
+It needs the GitHub App's repository **Actions: write**, or a PAT that may
+re-run workflows. Each installation token it asks for is scoped to the one
+repository, with Actions write and Metadata read only. `firerunner doctor`
+checks the permission. Pending re-runs are held in memory, so a restart drops
+them, and those jobs need the manual re-run.
+
 **Flags:**
 
 - `--jit-addr` / `FR_JIT_ADDR` (required with an EC2 tier): the control VM's

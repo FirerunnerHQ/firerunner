@@ -8,6 +8,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -21,6 +22,7 @@ import (
 	"github.com/firerunnerhq/firerunner/internal/jobevent"
 	"github.com/firerunnerhq/firerunner/internal/jobidentity"
 	"github.com/firerunnerhq/firerunner/internal/provisioner"
+	"github.com/firerunnerhq/firerunner/internal/rerun"
 	"github.com/firerunnerhq/firerunner/internal/scheduler"
 	"github.com/firerunnerhq/firerunner/internal/tenantstate"
 )
@@ -48,6 +50,68 @@ func TestEC2OptionsAreTheTenants(t *testing.T) {
 		t.Fatalf("heard %q", heard)
 	}
 }
+
+// With --rerun-interrupted, an EC2 tier hands a runner interrupted during
+// its job, and the listener each runner's job, to the tenant's re-runs; an
+// interruption is counted in the tier's health either way, and the cache's
+// own JobStarted hook still runs.
+func TestInterruptedJobsReachTheTenantsReruns(t *testing.T) {
+	s := &shard{cfg: &config.Config{}, log: slog.New(slog.DiscardHandler)}
+	tier := config.Tier{Name: "t", EC2: &config.EC2Tier{InstanceTypes: []string{"c8a.large"}}}
+	api := &countingRerunAPI{}
+	var cacheHeard string
+	var now atomic.Int64
+	now.Store(time.Unix(1_800_000_000, 0).UnixNano())
+	hooks := tenantHooks{
+		onJobStarted: func(_ context.Context, j jobidentity.Job) { cacheHeard = j.Runner },
+		rerun:        rerun.New(rerun.Options{API: api, Now: func() time.Time { return time.Unix(0, now.Load()) }}),
+	}
+	tracker := health.NewTracker("t")
+	o := s.ec2Options(tenant{Owner: "o"}, tier, hooks, tracker, assigned.New(nil))
+	lc := s.listenerConfig(tenant{Owner: "o"}, tier, hooks, tracker, assigned.New(nil), s.log, nil)
+	lc.OnJobStarted(context.Background(), jobidentity.Job{Runner: "r1", Repository: "acme/app", RunID: 100, JobID: "7"})
+	lc.OnJobCompleted(jobidentity.Job{Runner: "r2", Repository: "acme/app", RunID: 101, JobID: "8"})
+	lc.OnJobStarted(context.Background(), jobidentity.Job{Runner: "r3", Repository: "acme/app", RunID: 102, JobID: "9"})
+	o.Interrupted("r1", true)
+	o.Interrupted("r2", true)
+	o.Interrupted("r3", false) // idle: no re-run
+	if cacheHeard != "r3" {
+		t.Fatalf("the cache's JobStarted hook heard %q", cacheHeard)
+	}
+	if got := tracker.Snapshot().Interruptions; got["job"] != 2 || got["idle"] != 1 {
+		t.Fatalf("interruptions %v, want job 2, idle 1", got)
+	}
+	// One Poll on, each pending run is read once: runs 100 and 101.
+	now.Add(int64(rerun.DefaultPoll))
+	hooks.rerun.Step(context.Background())
+	if got := api.read(); !slices.Equal(got, []int64{100, 101}) {
+		t.Fatalf("runs read %v, want [100 101]", got)
+	}
+}
+
+// countingRerunAPI records the runs it is asked for; they never complete.
+type countingRerunAPI struct {
+	mu   sync.Mutex
+	runs []int64
+}
+
+func (a *countingRerunAPI) Run(_ context.Context, _ string, id int64) (rerun.Run, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.runs = append(a.runs, id)
+	return rerun.Run{Attempt: 1}, nil
+}
+
+func (a *countingRerunAPI) read() []int64 {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return slices.Sorted(slices.Values(a.runs))
+}
+func (a *countingRerunAPI) AttemptJobs(context.Context, string, int64, int) ([]rerun.JobResult, error) {
+	return nil, nil
+}
+func (a *countingRerunAPI) RerunJob(context.Context, string, int64) error        { return nil }
+func (a *countingRerunAPI) RerunFailedJobs(context.Context, string, int64) error { return nil }
 
 // A tenant's job limit also bounds its machines' lives, from launch, so a
 // machine whose job's start is never reported still ends; the install's own

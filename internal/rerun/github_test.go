@@ -1,0 +1,213 @@
+package rerun
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strconv"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/firerunnerhq/firerunner/internal/ghauth"
+)
+
+// fakeGitHub serves the endpoints GitHub uses, recording each request.
+type fakeGitHub struct {
+	mu       sync.Mutex
+	requests []string // "METHOD path?query"
+	tokenReq []map[string]any
+	status   map[string]int    // path → status to answer instead
+	headers  map[string]string // set on a non-2xx answer
+	jobs     int               // the attempt's job count
+}
+
+func (f *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	f.requests = append(f.requests, r.Method+" "+r.URL.RequestURI())
+	code := f.status[r.URL.Path]
+	headers, jobs := f.headers, f.jobs
+	if r.URL.Path == "/app/installations/42/access_tokens" {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		f.tokenReq = append(f.tokenReq, body)
+	}
+	f.mu.Unlock()
+	if code != 0 {
+		for k, v := range headers {
+			w.Header().Set(k, v)
+		}
+		w.WriteHeader(code)
+		return
+	}
+	switch {
+	case r.URL.Path == "/app/installations/42/access_tokens":
+		w.WriteHeader(http.StatusCreated)
+		fmt.Fprintf(w, `{"token":"ghs_t","expires_at":%q}`, time.Now().Add(time.Hour).Format(time.RFC3339))
+	case r.URL.Path == "/repos/acme/app/actions/runs/100":
+		fmt.Fprint(w, `{"status":"completed","run_attempt":2}`)
+	case r.URL.Path == "/repos/acme/app/actions/runs/100/attempts/2/jobs":
+		page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+		var out []map[string]any
+		for i := (page - 1) * 100; i < min(page*100, jobs); i++ {
+			c := "success"
+			if i%2 == 0 {
+				c = "failure"
+			}
+			out = append(out, map[string]any{"id": i + 1, "conclusion": c})
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"total_count": jobs, "jobs": out})
+	case r.Method == http.MethodPost:
+		w.WriteHeader(http.StatusCreated)
+		fmt.Fprint(w, `{}`)
+	default:
+		w.WriteHeader(http.StatusNotFound)
+	}
+}
+
+func (f *fakeGitHub) seen() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.requests)
+}
+
+func testClient(t *testing.T, pat string) (*GitHub, *fakeGitHub) {
+	t.Helper()
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &fakeGitHub{jobs: 3}
+	srv := httptest.NewTLSServer(f)
+	t.Cleanup(srv.Close)
+	g, err := NewGitHub("https://github.com/acme", pat, ghauth.App{InstallationID: 42, JWT: ghauth.NewJWT("Iv1.x", ghauth.KeySigner{Key: key})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.base, g.client = srv.URL, srv.Client()
+	return g, f
+}
+
+// An App's token is scoped to the one repository, with actions write and
+// metadata read only, and is reused.
+func TestGitHubTokenIsScopedAndCached(t *testing.T) {
+	g, f := testClient(t, "")
+	ctx := context.Background()
+	run, err := g.Run(ctx, "acme/app", 100)
+	if err != nil || run != (Run{Completed: true, Attempt: 2}) {
+		t.Fatalf("Run = %+v, %v", run, err)
+	}
+	if err := g.RerunJob(ctx, "acme/app", 7); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.tokenReq) != 1 {
+		t.Fatalf("%d token requests, want 1 (cached)", len(f.tokenReq))
+	}
+	got, _ := json.Marshal(f.tokenReq[0])
+	if want := `{"permissions":{"actions":"write","metadata":"read"},"repositories":["app"]}`; string(got) != want {
+		t.Fatalf("token request %s, want %s", got, want)
+	}
+	want := []string{
+		"POST /app/installations/42/access_tokens",
+		"GET /repos/acme/app/actions/runs/100",
+		"POST /repos/acme/app/actions/jobs/7/rerun",
+	}
+	if got := f.seen(); !slices.Equal(got, want) {
+		t.Fatalf("requests %q, want %q", got, want)
+	}
+}
+
+// A PAT is used as it is: no token is minted.
+func TestGitHubPAT(t *testing.T) {
+	g, f := testClient(t, "ghp_x")
+	if err := g.RerunFailedJobs(context.Background(), "acme/app", 100); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := f.seen(), []string{"POST /repos/acme/app/actions/runs/100/rerun-failed-jobs"}; !slices.Equal(got, want) {
+		t.Fatalf("requests %q, want %q", got, want)
+	}
+}
+
+// An attempt's jobs are listed page by page, up to their total; a run with
+// more than the client will list is not re-run.
+func TestGitHubAttemptJobs(t *testing.T) {
+	g, f := testClient(t, "ghp_x")
+	f.jobs = 150
+	jobs, err := g.AttemptJobs(context.Background(), "acme/app", 100, 2)
+	if err != nil || len(jobs) != 150 || jobs[0] != (JobResult{ID: 1, Failed: true}) || jobs[149] != (JobResult{ID: 150}) {
+		t.Fatalf("AttemptJobs = %d jobs (%v...), %v", len(jobs), jobs[:min(2, len(jobs))], err)
+	}
+	if n := len(f.seen()); n != 2 {
+		t.Fatalf("%d pages read, want 2", n)
+	}
+	f.jobs = maxJobPages*100 + 1
+	if _, err := g.AttemptJobs(context.Background(), "acme/app", 100, 2); !errors.Is(err, ErrPermanent) {
+		t.Fatalf("too many jobs: err %v, want ErrPermanent", err)
+	}
+}
+
+// How each answer GitHub can give maps onto the Watcher's errors.
+func TestGitHubErrors(t *testing.T) {
+	for _, c := range []struct {
+		name      string
+		path      string
+		code      int
+		headers   map[string]string
+		pat       string
+		call      func(*GitHub) error
+		permanent bool
+		gone      bool
+	}{
+		{"run not found", "/repos/acme/app/actions/runs/100", 404, nil, "p", runCall, false, true},
+		{"run forbidden", "/repos/acme/app/actions/runs/100", 403, nil, "p", runCall, true, false},
+		{"re-run forbidden", "/repos/acme/app/actions/jobs/7/rerun", 403, nil, "p", rerunCall, true, false},
+		{"re-run unauthorized", "/repos/acme/app/actions/jobs/7/rerun", 401, nil, "p", rerunCall, true, false},
+		{"rate limited", "/repos/acme/app/actions/jobs/7/rerun", 403, map[string]string{"X-RateLimit-Remaining": "0"}, "p", rerunCall, false, false},
+		{"secondary rate limit", "/repos/acme/app/actions/jobs/7/rerun", 403, map[string]string{"Retry-After": "60"}, "p", rerunCall, false, false},
+		{"server error", "/repos/acme/app/actions/jobs/7/rerun", 502, nil, "p", rerunCall, false, false},
+		{"token refused for the repository", "/app/installations/42/access_tokens", 422, nil, "", rerunCall, true, false},
+		{"token server error", "/app/installations/42/access_tokens", 500, nil, "", rerunCall, false, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			g, f := testClient(t, c.pat)
+			f.status, f.headers = map[string]int{c.path: c.code}, c.headers
+			err := c.call(g)
+			if err == nil || errors.Is(err, ErrPermanent) != c.permanent || errors.Is(err, ErrGone) != c.gone {
+				t.Fatalf("err %v; want permanent %v, gone %v", err, c.permanent, c.gone)
+			}
+		})
+	}
+}
+
+func runCall(g *GitHub) error {
+	_, err := g.Run(context.Background(), "acme/app", 100)
+	return err
+}
+
+func rerunCall(g *GitHub) error { return g.RerunJob(context.Background(), "acme/app", 7) }
+
+// A malformed repository never reaches GitHub, and the client needs some
+// credentials.
+func TestGitHubRejects(t *testing.T) {
+	g, f := testClient(t, "p")
+	for _, r := range []string{"acme", "/app", "acme/", "acme/app/x", "acme/app?x"} {
+		if err := g.RerunJob(context.Background(), r, 7); !errors.Is(err, ErrPermanent) {
+			t.Errorf("repository %q: err %v, want ErrPermanent", r, err)
+		}
+	}
+	if n := len(f.seen()); n != 0 {
+		t.Fatalf("%d requests, want none", n)
+	}
+	if _, err := NewGitHub("https://github.com/acme", "", ghauth.App{}); err == nil {
+		t.Fatal("NewGitHub accepted no credentials")
+	}
+	if _, err := NewGitHub("http://github.com/acme", "p", ghauth.App{}); err == nil {
+		t.Fatal("NewGitHub accepted http")
+	}
+}

@@ -30,12 +30,20 @@ func (f *fakeEC2) polledAlone(id string) int {
 type interruptions struct {
 	mu        sync.Mutex
 	duringJob []bool
+	runners   []string
 }
 
-func (r *interruptions) record(duringJob bool) {
+func (r *interruptions) record(runner string, duringJob bool) {
 	r.mu.Lock()
 	r.duringJob = append(r.duringJob, duringJob)
+	r.runners = append(r.runners, runner)
 	r.mu.Unlock()
+}
+
+func (r *interruptions) names() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.runners...)
 }
 
 func (r *interruptions) got() []bool {
@@ -76,6 +84,9 @@ func TestLaunch_SpotInterruption(t *testing.T) {
 			}
 			if got := seen.got(); len(got) != 1 || got[0] != c.during {
 				t.Fatalf("interruptions reported = %v, want [%v]", got, c.during)
+			}
+			if got := seen.names(); len(got) != 1 || got[0] != "runner-1" {
+				t.Fatalf("interrupted runners = %v, want [runner-1]", got)
 			}
 			bs := h.p.c.Breakers()
 			if len(bs) != 1 || bs[0].Market != "spot" || bs[0].Type != inst.itype || bs[0].Subnet != inst.subnet || bs[0].Reason != "Server.SpotInstanceTermination" {

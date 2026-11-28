@@ -26,6 +26,7 @@ import (
 	"github.com/firerunnerhq/firerunner/internal/listener"
 	"github.com/firerunnerhq/firerunner/internal/provisioner"
 	"github.com/firerunnerhq/firerunner/internal/reconcile"
+	"github.com/firerunnerhq/firerunner/internal/rerun"
 	"github.com/firerunnerhq/firerunner/internal/schedule"
 	"github.com/firerunnerhq/firerunner/internal/scheduler"
 	"github.com/firerunnerhq/firerunner/internal/tenantstate"
@@ -119,12 +120,50 @@ type shard struct {
 	exiting context.Context
 }
 
-// tenantHooks are the callbacks that give a tenant's jobs a cache identity.
+// tenantHooks are the callbacks that give a tenant's jobs a cache identity,
+// and the tenant's re-runs of jobs a spot interruption failed.
 type tenantHooks struct {
 	onJobStarted func(context.Context, jobidentity.Job)
 	onJobOffered func(jobidentity.Job)
 	onRunnerJob  func(runner string)
 	onRunnerID   func(runner string, id int64)
+	// rerun, when --rerun-interrupted is on, joins interrupted runners
+	// with the jobs the listener reports; shard.start sets it.
+	rerun *rerun.Watcher
+}
+
+// jobStarted is the listener's OnJobStarted: the cache identity's, and the
+// re-runs' record of each runner's job.
+func (h tenantHooks) jobStarted() func(context.Context, jobidentity.Job) {
+	if h.rerun == nil {
+		return h.onJobStarted
+	}
+	return func(ctx context.Context, j jobidentity.Job) {
+		h.rerun.JobOf(j.Runner, j.Repository, j.RunID, j.JobID, false)
+		if h.onJobStarted != nil {
+			h.onJobStarted(ctx, j)
+		}
+	}
+}
+
+// jobCompleted is the listener's OnJobCompleted: GitHub can end a lost
+// runner's job before the provisioner sees the interruption.
+func (h tenantHooks) jobCompleted() func(jobidentity.Job) {
+	if h.rerun == nil {
+		return nil
+	}
+	return func(j jobidentity.Job) { h.rerun.JobOf(j.Runner, j.Repository, j.RunID, j.JobID, true) }
+}
+
+// interrupted is an EC2 tier's Interrupted: counted in its health, and,
+// during a job, handed to the tenant's re-runs when they are on.
+func (h tenantHooks) interrupted(tracker *health.Tracker) func(runner string, duringJob bool) {
+	return func(runner string, duringJob bool) {
+		tracker.Interrupted(duringJob)
+		if duringJob && h.rerun != nil {
+			h.rerun.Interrupted(runner)
+		}
+	}
 }
 
 // identityHooks resolves a tenant's job identities with its own credentials.
@@ -205,19 +244,20 @@ func heldBy(sched func() *scheduler.Scheduler) func() (int, string, string) {
 // assigns.
 func (s *shard) listenerConfig(t tenant, tier config.Tier, hooks tenantHooks, tracker *health.Tracker, jobs *assigned.Jobs, log *slog.Logger, held func() (int, string, string)) listener.Config {
 	return listener.Config{
-		Held:          held,
-		URL:           t.URL,
-		OnJobStarted:  hooks.onJobStarted,
-		OnJobOffered:  hooks.onJobOffered,
-		OnRunnerID:    hooks.onRunnerID,
-		Events:        s.eventsFor(t),
-		Health:        tracker,
-		Pending:       jobs,
-		Name:          tier.Name,
-		RunnerGroup:   t.RunnerGroup,
-		RunnerGroupID: t.RunnerGroupID,
-		Labels:        tier.Labels,
-		MaxRunners:    tier.Max,
+		Held:           held,
+		URL:            t.URL,
+		OnJobStarted:   hooks.jobStarted(),
+		OnJobCompleted: hooks.jobCompleted(),
+		OnJobOffered:   hooks.onJobOffered,
+		OnRunnerID:     hooks.onRunnerID,
+		Events:         s.eventsFor(t),
+		Health:         tracker,
+		Pending:        jobs,
+		Name:           tier.Name,
+		RunnerGroup:    t.RunnerGroup,
+		RunnerGroupID:  t.RunnerGroupID,
+		Labels:         tier.Labels,
+		MaxRunners:     tier.Max,
 		// A named install outlives its process: keep its scale set across
 		// restarts and control VM replacements.
 		KeepOnClose:    t.KeepOnClose,
@@ -252,7 +292,7 @@ func (s *shard) ec2Options(t tenant, tier config.Tier, hooks tenantHooks, tracke
 		OnRunnerJob: hooks.onRunnerJob,
 		Launched:    tracker.Launched,
 		FellBack:    tracker.FellBack,
-		Interrupted: tracker.Interrupted,
+		Interrupted: hooks.interrupted(tracker),
 		PoolState: func(target, ready, warming int) {
 			tracker.SetPool(health.PoolState{Target: target, Ready: ready, Warming: warming})
 		},
@@ -787,6 +827,16 @@ func (s *shard) start(ctx context.Context, t tenant, hooks tenantHooks) (_ *serv
 		}
 	}
 
+	// The re-runs of jobs a spot interruption failed, shared by the
+	// tenant's tiers; only EC2 tiers run on spot.
+	if cfg.RerunInterrupted && slices.ContainsFunc(t.Tiers, config.Tier.IsEC2) {
+		if api, err := rerun.NewGitHub(t.URL, t.Token, t.Auth); err != nil {
+			log.Warn("re-running interrupted jobs disabled", "err", err)
+		} else {
+			hooks.rerun = rerun.New(rerun.Options{API: api, Logger: log})
+		}
+	}
+
 	// A tier's provisioner and listener share its health and the jobs
 	// assigned to it: the listener records both, and an EC2 provisioner
 	// reports its launch paths and asks whether a launch may take the pool.
@@ -864,6 +914,9 @@ func (s *shard) start(ctx context.Context, t tenant, hooks tenantHooks) (_ *serv
 	}
 	for _, pool := range pools {
 		go pool.Run(ctx)
+	}
+	if hooks.rerun != nil {
+		go hooks.rerun.Run(ctx)
 	}
 	if t.ID != "" {
 		go s.followHot(ctx, t, st.tiers, st.scheds, st.bound, log)

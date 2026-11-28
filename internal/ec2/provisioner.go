@@ -186,8 +186,8 @@ type Options struct {
 	// cache-server's scope checks.
 	Cache *CacheOptions
 	// Interrupted, when set, is told each spot instance AWS took back while
-	// it ran a runner; duringJob says whether its job had started.
-	Interrupted func(duringJob bool)
+	// it ran a runner: the runner's name, and whether its job had started.
+	Interrupted func(runner string, duringJob bool)
 	// FellBack, when set, is told each new instance that EC2 placed on
 	// other than the tier's first choice: FallbackMarket, FallbackType or
 	// FallbackSubnet, the first that differs.
@@ -609,7 +609,7 @@ func (w *waiter) spotInterrupted(ip netip.Addr, s instanceState, why string) {
 		w.p.c.breakers.fail(option{config.MarketSpot, w.itype, w.subnet}, why)
 	}
 	if w.p.o.Interrupted != nil {
-		w.p.o.Interrupted(duringJob)
+		w.p.o.Interrupted(w.runner, duringJob)
 	}
 }
 
