@@ -9,7 +9,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"os"
 	"strings"
 	"sync"
 	"time"
@@ -45,20 +44,9 @@ type runResult struct {
 }
 
 func NewGitHub(rawURL, pat string, app ghauth.App) (*GitHub, error) {
-	u, err := url.Parse(rawURL)
-	if err != nil || u.Scheme != "https" || u.Host == "" {
-		return nil, errors.New("GitHub URL must use https")
-	}
-	host := strings.ToLower(u.Host)
-	base := u.Scheme + "://" + host + "/api/v3"
-	// Keep API routing consistent with the scaleset client, including hosted
-	// Enterprise Cloud tenants and the explicit GHES override.
-	_, forceGHES := os.LookupEnv("GITHUB_ACTIONS_FORCE_GHES")
-	if !forceGHES && (host == "github.com" || host == "www.github.com" || host == "github.localhost" || strings.HasSuffix(host, ".ghe.com")) {
-		if host == "www.github.com" {
-			host = "github.com"
-		}
-		base = "https://api." + host
+	base, err := ghauth.APIBase(rawURL)
+	if err != nil {
+		return nil, err
 	}
 	return &GitHub{base: base, pat: pat, app: app, client: &http.Client{Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil
 }

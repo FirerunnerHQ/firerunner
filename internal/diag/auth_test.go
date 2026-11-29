@@ -332,7 +332,28 @@ func TestAppPermissions(t *testing.T) {
 		{"org, extras sorted", map[string]string{"organization_self_hosted_runners": "write", "packages": "read", "contents": "read", "zz_new": "read"}, false, levelWarn,
 			"contents: read (lets the key read (or write) repository source); packages: read (lets the key pull private packages and container images, which often hold source or dependencies); zz_new: read (lets the key access GitHub beyond managing runners)", false},
 	} {
-		got := appPermissions(c.granted, c.repo, c.cache)
+		got := appPermissions(c.granted, c.repo, c.cache, false)
+		if got.Level != c.level || !strings.Contains(got.Detail, c.detail) {
+			t.Errorf("%s: %s %q, want %s containing %q", c.name, got.Level, got.Detail, c.level, c.detail)
+		}
+	}
+	// --rerun-interrupted needs actions: write, which also covers the cache's
+	// actions read; without it, write is more than firerunner uses.
+	all := map[string]string{"organization_self_hosted_runners": "write", "actions": "write", "contents": "read", "pull_requests": "read"}
+	for _, c := range []struct {
+		name         string
+		granted      map[string]string
+		cache, rerun bool
+		level        string
+		detail       string
+	}{
+		{"rerun, actions write", map[string]string{"metadata": "read", "organization_self_hosted_runners": "write", "actions": "write"}, false, true, levelPass, "actions (write) to re-run"},
+		{"rerun, actions read only", map[string]string{"metadata": "read", "organization_self_hosted_runners": "write", "actions": "read"}, false, true, levelFail, `actions: "read"`},
+		{"rerun, no actions", map[string]string{"metadata": "read", "organization_self_hosted_runners": "write"}, false, true, levelFail, `actions: ""`},
+		{"rerun and cache", all, true, true, levelPass, "for the cache, and actions (write)"},
+		{"cache, no rerun: actions write is extra", all, true, false, levelWarn, "actions: write"},
+	} {
+		got := appPermissions(c.granted, false, c.cache, c.rerun)
 		if got.Level != c.level || !strings.Contains(got.Detail, c.detail) {
 			t.Errorf("%s: %s %q, want %s containing %q", c.name, got.Level, got.Detail, c.level, c.detail)
 		}

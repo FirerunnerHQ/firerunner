@@ -13,6 +13,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -210,3 +212,23 @@ type App struct {
 
 // Valid reports whether a is an App at all, rather than a PAT install's zero.
 func (a App) Valid() bool { return a.JWT != nil && a.InstallationID > 0 }
+
+// APIBase returns the REST API root for a GitHub URL (an organization or
+// repository on github.com, a ghe.com tenant, or a GHES host), routed the way
+// the scaleset client routes it, including its GITHUB_ACTIONS_FORCE_GHES
+// override.
+func APIBase(rawURL string) (string, error) {
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Scheme != "https" || u.Host == "" {
+		return "", errors.New("GitHub URL must use https")
+	}
+	host := strings.ToLower(u.Host)
+	_, forceGHES := os.LookupEnv("GITHUB_ACTIONS_FORCE_GHES")
+	if !forceGHES && (host == "github.com" || host == "www.github.com" || host == "github.localhost" || strings.HasSuffix(host, ".ghe.com")) {
+		if host == "www.github.com" {
+			host = "github.com"
+		}
+		return "https://api." + host, nil
+	}
+	return "https://" + host + "/api/v3", nil
+}

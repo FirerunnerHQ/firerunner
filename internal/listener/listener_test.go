@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"slices"
 	"testing"
 
 	"github.com/actions/scaleset"
@@ -334,6 +335,23 @@ func TestJobIdentityComesFromControlPlane(t *testing.T) {
 	}
 	want := jobidentity.Job{WorkflowRef: "owner/repo/.github/workflows/ci.yml@refs/heads/main", Runner: "runner", Repository: "owner/repo", Event: "pull_request", RunID: 42, JobID: "job"}
 	if got != want {
+		t.Fatalf("got %+v want %+v", got, want)
+	}
+}
+
+// A job's end on a runner is reported with its run and job, for the re-runs
+// of interrupted jobs; an end with no runner is not.
+func TestJobCompletedIsReported(t *testing.T) {
+	var got []jobidentity.Job
+	a := &scaler{log: testLogger(), onJobEnded: func(j jobidentity.Job) { got = append(got, j) }}
+	base := scaleset.JobMessageBase{OwnerName: "owner", RepositoryName: "repo", EventName: "push", WorkflowRunID: 42, JobID: "7", JobWorkflowRef: "owner/repo/.github/workflows/ci.yml@refs/heads/main"}
+	for _, runner := range []string{"runner", ""} {
+		if err := a.HandleJobCompleted(context.Background(), &scaleset.JobCompleted{RunnerName: runner, Result: "failed", JobMessageBase: base}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := []jobidentity.Job{{WorkflowRef: base.JobWorkflowRef, Runner: "runner", Repository: "owner/repo", Event: "push", RunID: 42, JobID: "7"}}
+	if !slices.Equal(got, want) {
 		t.Fatalf("got %+v want %+v", got, want)
 	}
 }

@@ -129,6 +129,10 @@ type Config struct {
 	// RunnerSweep is "on", "dry-run" or "off": whether offline runners this
 	// install does not track are removed from its scale sets.
 	RunnerSweep string
+	// RerunInterrupted re-runs a job a spot interruption failed, once its
+	// workflow run completes (internal/rerun). It needs the App's
+	// repository Actions: write, or a PAT that may re-run.
+	RerunInterrupted bool
 	// Owner names this install: the firerunner:owner tag on everything it
 	// launches, and its scale-set session owner. Empty means the host name.
 	Owner string
@@ -491,6 +495,7 @@ func newFlagSet(c *Config, v *flagVals, er *envReader) *flag.FlagSet {
 	fs.StringVar(&c.EC2CacheAddr, "ec2-cache-addr", env("FR_EC2_CACHE_ADDR", ""), "host:port of the cache-server that EC2 tiers with ec2.cache reach over the VPC (e.g. 10.0.0.5:8099, or the --jit-host name); required with such a tier")
 	fs.DurationVar(&c.JITTTL, "jit-ttl", er.duration("FR_JIT_TTL", 5*time.Minute), "how long an EC2 instance's JIT config waits to be fetched before it expires")
 	fs.StringVar(&c.Owner, "owner", env("FR_OWNER", ""), "name of this install: tagged as firerunner:owner on every instance it launches, so its pool and reaper find them again. Defaults to the host name; set a stable value when the control VM can be replaced. Setting it also keeps the tiers' scale sets registered across restarts (without it, a scale set this process created is deleted when it stops)")
+	fs.BoolVar(&c.RerunInterrupted, "rerun-interrupted", er.boolean("FR_RERUN_INTERRUPTED", false), "re-run a job that failed because AWS took back its spot instance, once its workflow run completes, at most up to the run's third attempt. Needs the GitHub App's repository Actions: write permission (or a PAT that may re-run); firerunner doctor checks it")
 	fs.StringVar(&c.RunnerSweep, "runner-sweep", env("FR_RUNNER_SWEEP", "on"), "every 5 minutes, remove offline runners in this install's scale sets that it does not track (left by a launch that died before connecting, or by an earlier process), once two sweeps in a row find them: on, dry-run (log only), or off")
 	fs.StringVar(&c.EC2PoolKeyFile, "ec2-pool-key-file", "", "file holding the key (at least 32 bytes) that signs ec2 pool instances and runner tags, so a restarted firerunner reuses the pool instances it launched, trusts no others, and deregisters only runners it launched; keep it the same across restarts and control VMs. Unset, each process makes a random key: the pool is rebuilt after a restart, and runners an earlier process launched are left to --max-vm-lifetime. Default FR_EC2_POOL_KEY_FILE")
 	fs.StringVar(&c.EC2Reaper, "ec2-reaper", env("FR_EC2_REAPER", "on"), "clean up EC2 instances and spot requests this install left behind (after a crash or restart, including pool instances left mid-claim): on, dry-run (log only), or off (nothing cleans them up)")

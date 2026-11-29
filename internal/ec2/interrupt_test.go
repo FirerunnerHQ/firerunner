@@ -1,9 +1,12 @@
 package ec2
 
 import (
+	"bytes"
 	"context"
+	"log/slog"
 	"net/http"
 	"net/netip"
+	"strings"
 	"sync"
 	"testing"
 
@@ -30,18 +33,59 @@ func (f *fakeEC2) polledAlone(id string) int {
 type interruptions struct {
 	mu        sync.Mutex
 	duringJob []bool
+	runners   []string
 }
 
-func (r *interruptions) record(duringJob bool) {
+func (r *interruptions) record(runner string, duringJob bool) {
 	r.mu.Lock()
 	r.duringJob = append(r.duringJob, duringJob)
+	r.runners = append(r.runners, runner)
 	r.mu.Unlock()
+}
+
+func (r *interruptions) names() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.runners...)
 }
 
 func (r *interruptions) got() []bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return append([]bool(nil), r.duringJob...)
+}
+
+// TestLaunch_SpotInterruptionRerunHint: the log asks a person to re-run the
+// job only when firerunner will not (Options.Reruns).
+func TestLaunch_SpotInterruptionRerunHint(t *testing.T) {
+	for _, reruns := range []bool{false, true} {
+		var logs bytes.Buffer
+		var mu sync.Mutex
+		var seen interruptions
+		h := newHarness(t, func(o *Options) {
+			o.EC2.Market = config.MarketSpot
+			o.Interrupted = seen.record
+			o.Reruns = reruns
+			o.Logger = slog.New(slog.NewTextHandler(lockedWriter{mu: &mu, w: &logs}, nil))
+		})
+		errc := h.launch(context.Background())
+		inst := h.instance(t)
+		if code, _ := h.fetch(inst.ip); code != http.StatusOK {
+			t.Fatalf("fetch = %d", code)
+		}
+		h.report(t, inst.ip, "phase=listening")
+		h.report(t, inst.ip, "phase=job")
+		h.f.setStateFor(inst.id, types.InstanceStateNameShuttingDown, "Server.SpotInstanceTermination")
+		if err := waitErr(t, errc); err != nil {
+			t.Fatal(err)
+		}
+		mu.Lock()
+		out := logs.String()
+		mu.Unlock()
+		if hint := strings.Contains(out, "re-run it from the run's page"); hint == reruns {
+			t.Fatalf("reruns %v: the log asks for a manual re-run: %v\n%s", reruns, hint, out)
+		}
+	}
 }
 
 // TestLaunch_SpotInterruption: a spot instance AWS terminates under its runner
@@ -76,6 +120,9 @@ func TestLaunch_SpotInterruption(t *testing.T) {
 			}
 			if got := seen.got(); len(got) != 1 || got[0] != c.during {
 				t.Fatalf("interruptions reported = %v, want [%v]", got, c.during)
+			}
+			if got := seen.names(); len(got) != 1 || got[0] != "runner-1" {
+				t.Fatalf("interrupted runners = %v, want [runner-1]", got)
 			}
 			bs := h.p.c.Breakers()
 			if len(bs) != 1 || bs[0].Market != "spot" || bs[0].Type != inst.itype || bs[0].Subnet != inst.subnet || bs[0].Reason != "Server.SpotInstanceTermination" {

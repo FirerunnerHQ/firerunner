@@ -58,6 +58,9 @@ type Config struct {
 	CommitSHA string
 
 	OnJobStarted func(context.Context, jobidentity.Job)
+	// OnJobCompleted, if set, is told each job GitHub reports ended on a
+	// runner (JobCompleted with a runner name), as it arrives.
+	OnJobCompleted func(jobidentity.Job)
 	// OnJobOffered, if set, is told each job GitHub offers or assigns to the
 	// scale set (JobAvailable, JobAssigned), as it arrives: the cache's
 	// identity discovery takes its candidate runs from them.
@@ -492,6 +495,7 @@ func (s *ScaleSet) runSession(ctx context.Context, sess session, onDesired Desir
 	a := &scaler{
 		onDesired:    onDesired,
 		onJobStarted: s.cfg.OnJobStarted,
+		onJobEnded:   s.cfg.OnJobCompleted,
 		onBusy:       onBusy,
 		onCompleted:  onCompleted,
 		held:         s.cfg.Held,
@@ -817,6 +821,7 @@ func RemoveByName(ctx context.Context, cfg Config) (bool, error) {
 // that a sibling scale set (same name, another runner group) could start now.
 type scaler struct {
 	onJobStarted func(context.Context, jobidentity.Job)
+	onJobEnded   func(jobidentity.Job)
 	onDesired    DesiredFunc
 	onBusy       BusyFunc
 	onCompleted  CompletedFunc
@@ -1044,6 +1049,11 @@ func (a *scaler) HandleJobCompleted(_ context.Context, j *scaleset.JobCompleted)
 	jobevent.Record(a.events, e)
 	if a.onCompleted != nil && j.RunnerName != "" {
 		a.onCompleted(j.RunnerName)
+	}
+	if a.onJobEnded != nil && j.RunnerName != "" {
+		ended := offeredJob(j.JobMessageBase)
+		ended.Runner = j.RunnerName
+		a.onJobEnded(ended)
 	}
 	return nil
 }
