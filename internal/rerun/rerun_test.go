@@ -264,7 +264,9 @@ func TestRerunDecision(t *testing.T) {
 		{"another job failed to start", []string{"r1"}, "failure", 1,
 			[]JobResult{failedOn(7, "r1", "failure"), failedOn(8, "", "startup_failure")}, false, "failed on its own"},
 		{"a person cancelled the run", []string{"r1"}, "cancelled", 1,
-			[]JobResult{failedOn(7, "r1", "cancelled")}, false, "was cancelled"},
+			[]JobResult{failedOn(7, "r1", "cancelled"), failedOn(8, "x", "cancelled")}, false, "was cancelled"},
+		{"the run is cancelled because ours was, alone", []string{"r1"}, "cancelled", 1,
+			[]JobResult{failedOn(7, "r1", "cancelled"), failedOn(8, "x", "success")}, true, "re-ran"},
 		{"ours did not fail", []string{"r1"}, "failure", 1,
 			[]JobResult{failedOn(7, "r1", "success"), failedOn(8, "x", "failure")}, false, "did not fail"},
 		{"re-run already: our runner is not in the attempt", []string{"r1"}, "failure", 2,
@@ -308,7 +310,7 @@ func TestAPIErrors(t *testing.T) {
 		log          string
 	}{
 		{"run read refused", func(f *fakeAPI) { f.runErr = fmt.Errorf("%w: 403", ErrPermanent) }, nil, "could not read the run for a job"},
-		{"run gone", func(f *fakeAPI) { f.runErr = fmt.Errorf("%w: 404", ErrGone) }, nil, "is gone"},
+		{"run gone or not visible", func(f *fakeAPI) { f.runErr = fmt.Errorf("%w: 404", ErrGone) }, nil, "level=WARN msg=\"the run of a job a spot interruption failed is gone, or these credentials cannot see it"},
 		{"re-run refused", func(f *fakeAPI) { f.rerunErr = fmt.Errorf("%w: 403", ErrPermanent) }, []int64{100}, "could not re-run for a job"},
 		{"run read fails for a while", func(f *fakeAPI) { f.runErr = transient }, []int64{100}, "trying again"},
 		{"listing fails for a while", func(f *fakeAPI) { f.jobsErr = transient }, []int64{100}, "trying again"},

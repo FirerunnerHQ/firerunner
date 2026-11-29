@@ -1146,7 +1146,8 @@ and their dependents.
 
 It re-runs nothing in five cases, and says why in its log:
 
-- a person cancelled the run;
+- a person cancelled the run: it is cancelled, and so are jobs that did not run
+  on an interrupted runner;
 - someone has re-run the run already;
 - the interrupted job did not fail;
 - another job failed on its own (`failure`, `timed_out` or `startup_failure`).
@@ -1154,6 +1155,10 @@ It re-runs nothing in five cases, and says why in its log:
   turn green without it;
 - the run is at its third attempt, so a job that keeps landing on reclaimed
   capacity does not loop.
+
+Like **Re-run failed jobs**, it also re-runs the run's cancelled jobs. Most are
+siblings a fail-fast matrix cancelled because of the interrupted job, but a job
+GitHub cancelled for exceeding its `timeout-minutes` comes back too.
 
 It needs the GitHub App's repository **Actions: write**, or a PAT that may
 re-run workflows. Each installation token it asks for is scoped to the one

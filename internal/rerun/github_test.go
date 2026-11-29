@@ -15,6 +15,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/firerunnerhq/firerunner/internal/ghauth"
 )
@@ -196,6 +197,14 @@ func TestGitHubErrors(t *testing.T) {
 				t.Fatalf("err %v does not carry GitHub's message %q", err, c.message)
 			}
 		})
+	}
+}
+
+// A message cut to length stays valid UTF-8.
+func TestTruncateKeepsUTF8(t *testing.T) {
+	got := truncate(strings.Repeat("a", 199)+"é", 200)
+	if !utf8.ValidString(got) || got != strings.Repeat("a", 199)+"..." {
+		t.Fatalf("truncate = %q", got)
 	}
 }
 

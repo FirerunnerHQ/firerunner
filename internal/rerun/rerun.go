@@ -14,9 +14,11 @@
 // grouped by run; each step checks the runs that are due, and when one has
 // completed, decides on its latest attempt:
 //
-//   - the run was cancelled: a person ended it, so nothing;
 //   - no job of the attempt ran on our runners: someone re-ran it already;
 //   - none of ours failed or was cancelled: nothing to do;
+//   - the run was cancelled, and so were jobs not ours: a person ended it.
+//     (A run whose only cancelled job is ours is GitHub's doing: a lost
+//     runner's job can conclude cancelled, and so then does its run.)
 //   - another job failed on its own (failure, timed_out, startup_failure):
 //     leave it to a person, since re-running a workflow's own failure is not
 //     ours to do, and the run could not turn green without it;
@@ -290,7 +292,7 @@ func (w *Watcher) check(ctx context.Context, k runKey, ours map[string]bool) boo
 	log := w.log.With("repository", k.repo, "runId", k.run)
 	run, err := w.o.API.Run(ctx, k.repo, k.run)
 	if errors.Is(err, ErrGone) {
-		log.Info("the run of a job a spot interruption failed is gone; nothing to re-run")
+		log.Warn("the run of a job a spot interruption failed is gone, or these credentials cannot see it; nothing to re-run", "err", err)
 		return true
 	}
 	if err != nil {
@@ -300,16 +302,12 @@ func (w *Watcher) check(ctx context.Context, k runKey, ours map[string]bool) boo
 		return false
 	}
 	log = log.With("attempt", run.Attempt)
-	if run.Conclusion == conclusionCancelled {
-		log.Info("the run of a job a spot interruption failed was cancelled; nothing to re-run")
-		return true
-	}
 	jobs, err := w.o.API.AttemptJobs(ctx, k.repo, k.run, run.Attempt)
 	if err != nil {
 		return w.failed(log, "could not list the run's jobs", err)
 	}
 	var lost, own []int64
-	present := false
+	present, othersCancelled := false, false
 	for _, j := range jobs {
 		switch {
 		case ours[j.Runner]:
@@ -319,6 +317,8 @@ func (w *Watcher) check(ctx context.Context, k runKey, ours map[string]bool) boo
 			}
 		case slices.Contains(ownFailures, j.Conclusion):
 			own = append(own, j.ID)
+		case j.Conclusion == conclusionCancelled:
+			othersCancelled = true
 		}
 	}
 	switch {
@@ -327,6 +327,9 @@ func (w *Watcher) check(ctx context.Context, k runKey, ours map[string]bool) boo
 		return true
 	case len(lost) == 0:
 		log.Info("the job a spot interruption hit did not fail; nothing to re-run")
+		return true
+	case run.Conclusion == conclusionCancelled && othersCancelled:
+		log.Info("the run of a job a spot interruption failed was cancelled; nothing to re-run")
 		return true
 	case len(own) > 0:
 		log.Warn("not re-running a job a spot interruption failed: the run also failed on its own; re-run it from the run's page", "jobs", lost, "failedOnItsOwn", own)
