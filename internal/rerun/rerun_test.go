@@ -23,15 +23,15 @@ type fakeAPI struct {
 	jobs      []JobResult
 	jobsErr   error
 	rerunErr  error
-	reads     int
-	reran     []string // "job 7" or "failed 100"
-	duringRun func()   // called inside RerunJob, outside mu
+	reads     []int64 // runs read
+	reran     []int64 // runs whose failed jobs were re-run
+	duringRun func()  // called inside RerunFailedJobs, outside mu
 }
 
-func (f *fakeAPI) Run(_ context.Context, r string, runID int64) (Run, error) {
+func (f *fakeAPI) Run(_ context.Context, _ string, runID int64) (Run, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.reads++
+	f.reads = append(f.reads, runID)
 	return f.run, f.runErr
 }
 
@@ -44,10 +44,10 @@ func (f *fakeAPI) AttemptJobs(_ context.Context, _ string, _ int64, attempt int)
 	return slices.Clone(f.jobs), f.jobsErr
 }
 
-func (f *fakeAPI) RerunJob(_ context.Context, _ string, jobID int64) error {
+func (f *fakeAPI) RerunFailedJobs(_ context.Context, _ string, runID int64) error {
 	f.mu.Lock()
 	hook := f.duringRun
-	f.reran = append(f.reran, fmt.Sprintf("job %d", jobID))
+	f.reran = append(f.reran, runID)
 	err := f.rerunErr
 	f.mu.Unlock()
 	if hook != nil {
@@ -56,20 +56,13 @@ func (f *fakeAPI) RerunJob(_ context.Context, _ string, jobID int64) error {
 	return err
 }
 
-func (f *fakeAPI) RerunFailedJobs(_ context.Context, _ string, runID int64) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.reran = append(f.reran, fmt.Sprintf("failed %d", runID))
-	return f.rerunErr
-}
-
 func (f *fakeAPI) set(fn func(*fakeAPI)) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	fn(f)
 }
 
-func (f *fakeAPI) reruns() []string {
+func (f *fakeAPI) reruns() []int64 {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return slices.Clone(f.reran)
@@ -78,7 +71,7 @@ func (f *fakeAPI) reruns() []string {
 func (f *fakeAPI) readCount() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.reads
+	return len(f.reads)
 }
 
 // clock is a test's time.
@@ -118,10 +111,10 @@ func (h *harness) step(d time.Duration) {
 	h.w.Step(context.Background())
 }
 
-func (h *harness) wantReruns(t *testing.T, want ...string) {
+func (h *harness) wantReruns(t *testing.T, want ...int64) {
 	t.Helper()
 	if got := h.api.reruns(); !slices.Equal(got, want) {
-		t.Fatalf("re-runs %q, want %q\nlog:\n%s", got, want, h.log)
+		t.Fatalf("re-runs %v, want %v\nlog:\n%s", got, want, h.log)
 	}
 }
 
@@ -130,77 +123,6 @@ func (h *harness) wantLog(t *testing.T, s string) {
 	if !strings.Contains(h.log.String(), s) {
 		t.Fatalf("log has no %q:\n%s", s, h.log)
 	}
-}
-
-// An interrupted job is re-run once its run completes, and only once,
-// whichever of its two reports came first.
-func TestInterruptedJobIsRerunWhenItsRunCompletes(t *testing.T) {
-	for _, c := range []struct {
-		name  string
-		order func(w *Watcher)
-	}{
-		{"job reported first", func(w *Watcher) {
-			w.JobOf("r1", repo, 100, "7", false)
-			w.Interrupted("r1")
-		}},
-		{"interruption first (JobStarted late)", func(w *Watcher) {
-			w.Interrupted("r1")
-			w.JobOf("r1", repo, 100, "7", false)
-		}},
-		{"job ended before the interruption was seen", func(w *Watcher) {
-			w.JobOf("r1", repo, 100, "7", true)
-			w.Interrupted("r1")
-		}},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			h := newHarness()
-			h.api.set(func(f *fakeAPI) { f.jobs = []JobResult{{ID: 7, Failed: true}, {ID: 8}} })
-			c.order(h.w)
-			h.step(DefaultPoll)
-			h.wantReruns(t) // the run is still going
-			h.api.set(func(f *fakeAPI) { f.run.Completed = true })
-			h.step(DefaultPoll)
-			h.wantReruns(t, "job 7")
-			h.step(DefaultPoll)
-			h.step(DefaultPoll)
-			h.wantReruns(t, "job 7")
-		})
-	}
-}
-
-// A runner that was not interrupted, or was interrupted without a job ever
-// being reported for it, costs no API call.
-func TestOnlyInterruptedJobsAreWatched(t *testing.T) {
-	h := newHarness()
-	h.api.set(func(f *fakeAPI) { f.run.Completed = true; f.jobs = []JobResult{{ID: 7, Failed: true}} })
-	h.w.JobOf("r1", repo, 100, "7", false)
-	h.w.JobOf("r2", repo, 100, "8", true)
-	h.w.Interrupted("r3")
-	for range 5 {
-		h.step(DefaultPoll)
-	}
-	if n := h.api.readCount(); n != 0 {
-		t.Fatalf("%d run reads, want none", n)
-	}
-	h.step(lostMemory)
-	h.wantLog(t, "no job was reported for a runner")
-	// Too late: r3 is forgotten.
-	h.w.JobOf("r3", repo, 100, "9", false)
-	h.step(DefaultPoll)
-	h.wantReruns(t)
-}
-
-// A job remembered past jobMemory after it ended no longer joins a late
-// interruption report, so memory stays bounded.
-func TestEndedJobIsForgotten(t *testing.T) {
-	h := newHarness()
-	h.api.set(func(f *fakeAPI) { f.run.Completed = true; f.jobs = []JobResult{{ID: 7, Failed: true}} })
-	h.w.JobOf("r1", repo, 100, "7", true)
-	h.step(jobMemory)
-	h.w.Interrupted("r1")
-	h.step(DefaultPoll)
-	h.wantReruns(t)
-	h.mustBeEmpty(t)
 }
 
 func (h *harness) mustBeEmpty(t *testing.T) {
@@ -212,57 +134,165 @@ func (h *harness) mustBeEmpty(t *testing.T) {
 	}
 }
 
-// Reports without a runner or a usable job ID are ignored.
+// failedOn is a job of the attempt that ran on runner and ended so.
+func failedOn(id int64, runner, conclusion string) JobResult {
+	return JobResult{ID: id, Runner: runner, Conclusion: conclusion}
+}
+
+// An interrupted runner's run has its failed jobs re-run once it completes,
+// and only once, whichever of its two reports came first.
+func TestInterruptedJobIsRerunWhenItsRunCompletes(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		order func(w *Watcher)
+	}{
+		{"job reported first", func(w *Watcher) {
+			w.JobOf("r1", repo, 100, false)
+			w.Interrupted("r1")
+		}},
+		{"interruption first (JobStarted late)", func(w *Watcher) {
+			w.Interrupted("r1")
+			w.JobOf("r1", repo, 100, false)
+		}},
+		{"job ended before the interruption was seen", func(w *Watcher) {
+			w.JobOf("r1", repo, 100, true)
+			w.Interrupted("r1")
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := newHarness()
+			h.api.set(func(f *fakeAPI) {
+				f.jobs = []JobResult{failedOn(7, "r1", "failure"), failedOn(8, "other", "success")}
+			})
+			c.order(h.w)
+			h.step(DefaultPoll)
+			h.wantReruns(t) // the run is still going
+			h.api.set(func(f *fakeAPI) { f.run.Completed, f.run.Conclusion = true, "failure" })
+			h.step(DefaultPoll)
+			h.wantReruns(t, 100)
+			h.step(DefaultPoll)
+			h.step(DefaultPoll)
+			h.wantReruns(t, 100)
+		})
+	}
+}
+
+// A runner that was not interrupted, or was interrupted with no run ever
+// reported for it, costs no API call.
+func TestOnlyInterruptedRunnersAreWatched(t *testing.T) {
+	h := newHarness()
+	h.api.set(func(f *fakeAPI) {
+		f.run = Run{Completed: true, Attempt: 1}
+		f.jobs = []JobResult{failedOn(7, "r3", "failure")}
+	})
+	h.w.JobOf("r1", repo, 100, false)
+	h.w.JobOf("r2", repo, 100, true)
+	h.w.Interrupted("r3")
+	for range 5 {
+		h.step(DefaultPoll)
+	}
+	if n := h.api.readCount(); n != 0 {
+		t.Fatalf("%d run reads, want none", n)
+	}
+	h.step(lostMemory)
+	h.wantLog(t, "GitHub reported no job for a runner")
+	// Too late: r3 is forgotten.
+	h.w.JobOf("r3", repo, 100, false)
+	h.step(DefaultPoll)
+	h.wantReruns(t)
+}
+
+// A run remembered past jobMemory after its job ended no longer joins a
+// late interruption report, so memory stays bounded; so does one whose job
+// never ended, past jobMaxAge.
+func TestEndedJobIsForgotten(t *testing.T) {
+	h := newHarness()
+	h.api.set(func(f *fakeAPI) {
+		f.run = Run{Completed: true, Attempt: 1}
+		f.jobs = []JobResult{failedOn(7, "r1", "failure")}
+	})
+	h.w.JobOf("r1", repo, 100, true)
+	h.w.JobOf("r2", repo, 100, false)
+	h.step(jobMemory)
+	h.w.Interrupted("r1")
+	h.step(jobMaxAge)
+	h.wantReruns(t)
+	h.w.mu.Lock()
+	delete(h.w.lost, "r1")
+	h.w.mu.Unlock()
+	h.mustBeEmpty(t)
+}
+
+// Reports without a runner or a run are ignored.
 func TestUnusableReportsAreIgnored(t *testing.T) {
 	h := newHarness()
-	for _, j := range []struct {
-		runner, repo string
-		run          int64
-		job          string
-	}{{"", repo, 1, "7"}, {"r1", "", 1, "7"}, {"r1", repo, 0, "7"}, {"r1", repo, 1, "x"}, {"r1", repo, 1, "0"}} {
-		h.w.JobOf(j.runner, j.repo, j.run, j.job, false)
-	}
+	h.w.JobOf("", repo, 1, false)
+	h.w.JobOf("r1", "", 1, false)
+	h.w.JobOf("r1", repo, 0, false)
 	h.w.Interrupted("")
-	h.w.Interrupted("r1") // no job known: waits as lost
+	h.w.Interrupted("r1") // no run known: waits as lost
 	h.step(DefaultPoll)
 	if n := h.api.readCount(); n != 0 {
 		t.Fatalf("%d run reads, want none", n)
 	}
+	h.wantLog(t, "names no runner or run")
 }
 
 // What a completed run's latest attempt says decides the re-run.
 func TestRerunDecision(t *testing.T) {
 	for _, c := range []struct {
-		name    string
-		ours    []string // job IDs interrupted
-		attempt int
-		jobs    []JobResult
-		want    []string
-		log     string
+		name       string
+		ours       []string // runners interrupted
+		conclusion string   // the run's
+		attempt    int
+		jobs       []JobResult
+		rerun      bool
+		log        string
 	}{
-		{"one of ours failed", []string{"7"}, 1, []JobResult{{7, true}, {8, false}}, []string{"job 7"}, "re-ran"},
-		{"one of ours failed beside a real failure", []string{"7"}, 1, []JobResult{{7, true}, {8, true}}, []string{"job 7"}, "re-ran"},
-		{"two of ours failed, nothing else", []string{"7", "8"}, 2, []JobResult{{7, true}, {8, true}, {9, false}}, []string{"failed 100"}, "re-ran"},
-		{"two of ours failed beside a real failure", []string{"7", "8"}, 1, []JobResult{{7, true}, {8, true}, {9, true}}, nil, "also failed on its own"},
-		{"two interrupted, one failed", []string{"7", "8"}, 1, []JobResult{{7, true}, {8, false}, {9, true}}, []string{"job 7"}, "re-ran"},
-		{"ours did not fail", []string{"7"}, 1, []JobResult{{7, false}, {8, true}}, nil, "did not fail"},
-		{"re-run already", []string{"7"}, 2, []JobResult{{17, true}, {18, false}}, nil, "re-run already"},
-		{"at the attempt limit", []string{"7"}, DefaultMaxAttempt, []JobResult{{7, true}}, nil, "attempt limit"},
-		{"below the attempt limit", []string{"7"}, DefaultMaxAttempt - 1, []JobResult{{7, true}}, []string{"job 7"}, "re-ran"},
+		{"ours failed", []string{"r1"}, "failure", 1,
+			[]JobResult{failedOn(7, "r1", "failure"), failedOn(8, "x", "success")}, true, "re-ran"},
+		{"ours concluded cancelled, as a lost runner may", []string{"r1"}, "failure", 1,
+			[]JobResult{failedOn(7, "r1", "cancelled")}, true, "re-ran"},
+		{"fail-fast cancelled our siblings", []string{"r1"}, "failure", 1,
+			[]JobResult{failedOn(7, "r1", "failure"), failedOn(8, "x", "cancelled"), failedOn(9, "", "cancelled")}, true, "re-ran"},
+		{"two of ours failed", []string{"r1", "r2"}, "failure", 2,
+			[]JobResult{failedOn(7, "r1", "failure"), failedOn(8, "r2", "failure"), failedOn(9, "x", "skipped")}, true, "re-ran"},
+		{"another job failed on its own", []string{"r1"}, "failure", 1,
+			[]JobResult{failedOn(7, "r1", "failure"), failedOn(8, "x", "failure")}, false, "failed on its own"},
+		{"another job timed out", []string{"r1"}, "failure", 1,
+			[]JobResult{failedOn(7, "r1", "failure"), failedOn(8, "x", "timed_out")}, false, "failed on its own"},
+		{"another job failed to start", []string{"r1"}, "failure", 1,
+			[]JobResult{failedOn(7, "r1", "failure"), failedOn(8, "", "startup_failure")}, false, "failed on its own"},
+		{"a person cancelled the run", []string{"r1"}, "cancelled", 1,
+			[]JobResult{failedOn(7, "r1", "cancelled")}, false, "was cancelled"},
+		{"ours did not fail", []string{"r1"}, "failure", 1,
+			[]JobResult{failedOn(7, "r1", "success"), failedOn(8, "x", "failure")}, false, "did not fail"},
+		{"re-run already: our runner is not in the attempt", []string{"r1"}, "failure", 2,
+			[]JobResult{failedOn(17, "r9", "failure")}, false, "re-run already"},
+		{"at the attempt limit", []string{"r1"}, "failure", DefaultMaxAttempt,
+			[]JobResult{failedOn(7, "r1", "failure")}, false, "attempt limit"},
+		{"below the attempt limit", []string{"r1"}, "failure", DefaultMaxAttempt - 1,
+			[]JobResult{failedOn(7, "r1", "failure")}, true, "re-ran"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			h := newHarness()
-			h.api.set(func(f *fakeAPI) { f.run = Run{Completed: true, Attempt: c.attempt}; f.jobs = c.jobs })
-			for i, id := range c.ours {
-				r := fmt.Sprintf("r%d", i)
-				h.w.JobOf(r, repo, 100, id, false)
+			h.api.set(func(f *fakeAPI) {
+				f.run = Run{Completed: true, Conclusion: c.conclusion, Attempt: c.attempt}
+				f.jobs = c.jobs
+			})
+			for _, r := range c.ours {
+				h.w.JobOf(r, repo, 100, false)
 				h.w.Interrupted(r)
 			}
 			h.step(DefaultPoll)
-			h.wantReruns(t, c.want...)
+			var want []int64
+			if c.rerun {
+				want = []int64{100}
+			}
+			h.wantReruns(t, want...)
 			h.wantLog(t, c.log)
 			h.step(DefaultPoll)
-			h.wantReruns(t, c.want...) // decided once
+			h.wantReruns(t, want...) // decided once
 		})
 	}
 }
@@ -274,24 +304,24 @@ func TestAPIErrors(t *testing.T) {
 	for _, c := range []struct {
 		name         string
 		set          func(*fakeAPI)
-		wantAfterFix []string
+		wantAfterFix []int64
 		log          string
 	}{
 		{"run read refused", func(f *fakeAPI) { f.runErr = fmt.Errorf("%w: 403", ErrPermanent) }, nil, "could not read the run for a job"},
 		{"run gone", func(f *fakeAPI) { f.runErr = fmt.Errorf("%w: 404", ErrGone) }, nil, "is gone"},
-		{"re-run refused", func(f *fakeAPI) { f.rerunErr = fmt.Errorf("%w: 403", ErrPermanent) }, []string{"job 7"}, "could not re-run for a job"},
-		{"run read fails for a while", func(f *fakeAPI) { f.runErr = transient }, []string{"job 7"}, "trying again"},
-		{"listing fails for a while", func(f *fakeAPI) { f.jobsErr = transient }, []string{"job 7"}, "trying again"},
-		{"re-run fails for a while", func(f *fakeAPI) { f.rerunErr = transient }, []string{"job 7", "job 7"}, "trying again"},
+		{"re-run refused", func(f *fakeAPI) { f.rerunErr = fmt.Errorf("%w: 403", ErrPermanent) }, []int64{100}, "could not re-run for a job"},
+		{"run read fails for a while", func(f *fakeAPI) { f.runErr = transient }, []int64{100}, "trying again"},
+		{"listing fails for a while", func(f *fakeAPI) { f.jobsErr = transient }, []int64{100}, "trying again"},
+		{"re-run fails for a while", func(f *fakeAPI) { f.rerunErr = transient }, []int64{100, 100}, "trying again"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			h := newHarness()
 			h.api.set(func(f *fakeAPI) {
-				f.run.Completed = true
-				f.jobs = []JobResult{{ID: 7, Failed: true}}
+				f.run = Run{Completed: true, Conclusion: "failure", Attempt: 1}
+				f.jobs = []JobResult{failedOn(7, "r1", "failure")}
 				c.set(f)
 			})
-			h.w.JobOf("r1", repo, 100, "7", false)
+			h.w.JobOf("r1", repo, 100, false)
 			h.w.Interrupted("r1")
 			h.step(DefaultPoll)
 			h.wantLog(t, c.log)
@@ -307,9 +337,9 @@ func TestAPIErrors(t *testing.T) {
 // SlowAfter, and dropped at GiveUp.
 func TestPollingPace(t *testing.T) {
 	h := newHarness()
-	h.w.JobOf("r1", repo, 100, "7", false)
+	h.w.JobOf("r1", repo, 100, false)
 	h.w.Interrupted("r1")
-	reads := func() int { return h.api.readCount() }
+	reads := h.api.readCount
 	h.step(DefaultPoll - time.Second)
 	if reads() != 0 {
 		t.Fatal("checked before its first Poll")
@@ -341,37 +371,37 @@ func TestPollingPace(t *testing.T) {
 	}
 }
 
-// A job of the same run interrupted while its run is being checked is not
-// lost: the run is checked again for it.
-func TestJobAddedDuringACheckIsCheckedAgain(t *testing.T) {
+// A runner of the same run interrupted while its run is being checked is
+// not lost: the run is checked again for it, from the attempt it is in.
+func TestRunnerAddedDuringACheckIsCheckedAgain(t *testing.T) {
 	h := newHarness()
 	h.api.set(func(f *fakeAPI) {
-		f.run.Completed = true
-		f.jobs = []JobResult{{ID: 7, Failed: true}}
+		f.run = Run{Completed: true, Conclusion: "failure", Attempt: 1}
+		f.jobs = []JobResult{failedOn(7, "r1", "failure")}
 		f.duringRun = func() {
-			h.w.JobOf("r2", repo, 100, "8", false)
+			h.w.JobOf("r2", repo, 100, false)
 			h.w.Interrupted("r2")
 		}
 	})
-	h.w.JobOf("r1", repo, 100, "7", false)
+	h.w.JobOf("r1", repo, 100, false)
 	h.w.Interrupted("r1")
 	h.step(DefaultPoll)
-	h.wantReruns(t, "job 7")
-	// The re-run made attempt 2, where job 8 failed again.
+	h.wantReruns(t, 100)
+	// The re-run made attempt 2, where r2's job was interrupted too.
 	h.api.set(func(f *fakeAPI) {
 		f.duringRun = nil
-		f.run = Run{Completed: true, Attempt: 2}
-		f.jobs = []JobResult{{ID: 17, Failed: false}, {ID: 8, Failed: true}}
+		f.run = Run{Completed: true, Conclusion: "failure", Attempt: 2}
+		f.jobs = []JobResult{failedOn(17, "r2", "failure")}
 	})
 	h.step(0) // due at once
-	h.wantReruns(t, "job 7", "job 8")
+	h.wantReruns(t, 100, 100)
 }
 
 // Run checks on its own ticker and stops with its context.
 func TestRunStopsWithItsContext(t *testing.T) {
-	api := &fakeAPI{run: Run{Completed: true, Attempt: 1}, jobs: []JobResult{{ID: 7, Failed: true}}}
+	api := &fakeAPI{run: Run{Completed: true, Conclusion: "failure", Attempt: 1}, jobs: []JobResult{failedOn(7, "r1", "failure")}}
 	w := New(Options{API: api, Poll: time.Millisecond})
-	w.JobOf("r1", repo, 100, "7", false)
+	w.JobOf("r1", repo, 100, false)
 	w.Interrupted("r1")
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})

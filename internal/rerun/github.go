@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/firerunnerhq/firerunner/internal/ghauth"
+	"github.com/firerunnerhq/firerunner/internal/jobidentity"
 )
 
 // GitHub is the REST API a Watcher uses, with its own HTTP client. With a
@@ -54,8 +55,9 @@ func NewGitHub(rawURL, pat string, app ghauth.App) (*GitHub, error) {
 // Run implements API.
 func (g *GitHub) Run(ctx context.Context, repo string, runID int64) (Run, error) {
 	var r struct {
-		Status  string `json:"status"`
-		Attempt int    `json:"run_attempt"`
+		Status     string `json:"status"`
+		Conclusion string `json:"conclusion"`
+		Attempt    int    `json:"run_attempt"`
 	}
 	err := g.do(ctx, repo, http.MethodGet, fmt.Sprintf("/actions/runs/%d", runID), &r)
 	var st statusError
@@ -68,7 +70,7 @@ func (g *GitHub) Run(ctx context.Context, repo string, runID int64) (Run, error)
 	if r.Attempt <= 0 {
 		return Run{}, errors.New("run has no attempt number")
 	}
-	return Run{Completed: r.Status == "completed", Attempt: r.Attempt}, nil
+	return Run{Completed: r.Status == "completed", Conclusion: r.Conclusion, Attempt: r.Attempt}, nil
 }
 
 // AttemptJobs implements API. A run with more jobs than it lists is not
@@ -80,6 +82,7 @@ func (g *GitHub) AttemptJobs(ctx context.Context, repo string, runID int64, atte
 			Total int `json:"total_count"`
 			Jobs  []struct {
 				ID         int64  `json:"id"`
+				Runner     string `json:"runner_name"`
 				Conclusion string `json:"conclusion"`
 			} `json:"jobs"`
 		}
@@ -88,7 +91,7 @@ func (g *GitHub) AttemptJobs(ctx context.Context, repo string, runID int64, atte
 			return nil, err
 		}
 		for _, j := range r.Jobs {
-			all = append(all, JobResult{ID: j.ID, Failed: j.Conclusion == "failure"})
+			all = append(all, JobResult{ID: j.ID, Runner: j.Runner, Conclusion: j.Conclusion})
 		}
 		if len(r.Jobs) == 0 || len(all) >= r.Total {
 			return all, nil
@@ -97,32 +100,35 @@ func (g *GitHub) AttemptJobs(ctx context.Context, repo string, runID int64, atte
 	return nil, fmt.Errorf("%w: the run has more than %d jobs", ErrPermanent, maxJobPages*100)
 }
 
-// RerunJob implements API.
-func (g *GitHub) RerunJob(ctx context.Context, repo string, jobID int64) error {
-	return g.do(ctx, repo, http.MethodPost, fmt.Sprintf("/actions/jobs/%d/rerun", jobID), nil)
-}
-
 // RerunFailedJobs implements API.
 func (g *GitHub) RerunFailedJobs(ctx context.Context, repo string, runID int64) error {
 	return g.do(ctx, repo, http.MethodPost, fmt.Sprintf("/actions/runs/%d/rerun-failed-jobs", runID), nil)
 }
 
-// statusError keeps an unexpected HTTP status.
+// statusError keeps an unexpected HTTP status, and GitHub's message for it.
 type statusError struct {
 	method, path string
 	code         int
-	limited      bool // a rate limit, not a refusal
+	limited      bool   // a rate limit, not a refusal
+	message      string // the body's "message", if any
 }
 
 func (e statusError) Error() string {
+	if e.message != "" {
+		return fmt.Sprintf("GitHub %s %s: HTTP %d: %s", e.method, e.path, e.code, e.message)
+	}
 	return fmt.Sprintf("GitHub %s %s: HTTP %d", e.method, e.path, e.code)
 }
 
-// do calls path, relative to repo's API root, as repo's token. A refusal of
-// the credentials (401, 403, or a 422 for the token) is ErrPermanent.
+// notPermitted is the start of GitHub's message for an App lacking a
+// permission ("Resource not accessible by integration"), as opposed to a
+// 403 about the run, such as one too old to re-run.
+const notPermitted = "Resource not accessible"
+
+// do calls path, relative to repo's API root, as repo's token. A refusal
+// (401, 403 but a rate limit, or a 422 for the token) is ErrPermanent.
 func (g *GitHub) do(ctx context.Context, repo, method, path string, out any) error {
-	owner, name, ok := strings.Cut(repo, "/")
-	if !ok || owner == "" || name == "" || strings.ContainsAny(name, "/?#") {
+	if !jobidentity.ValidRepository(repo) {
 		return fmt.Errorf("%w: invalid repository %q", ErrPermanent, repo)
 	}
 	tok, err := g.token(ctx, repo)
@@ -136,7 +142,10 @@ func (g *GitHub) do(ctx context.Context, repo, method, path string, out any) err
 	err = g.request(ctx, method, "/repos/"+repo+path, tok, body, out)
 	var st statusError
 	if errors.As(err, &st) && !st.limited && (st.code == http.StatusUnauthorized || st.code == http.StatusForbidden) {
-		return fmt.Errorf("%w: %w; does the App have repository Actions: write, or the PAT the right to re-run?", ErrPermanent, err)
+		if st.code == http.StatusUnauthorized || strings.HasPrefix(st.message, notPermitted) {
+			return fmt.Errorf("%w: %w; does the App have repository Actions: write, or the PAT the right to re-run?", ErrPermanent, err)
+		}
+		return fmt.Errorf("%w: %w", ErrPermanent, err)
 	}
 	return err
 }
@@ -204,12 +213,23 @@ func (g *GitHub) request(ctx context.Context, method, path, tok string, body io.
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK && !(method == http.MethodPost && resp.StatusCode == http.StatusCreated) {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+		var e struct {
+			Message string `json:"message"`
+		}
+		_ = json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&e)
 		limited := resp.Header.Get("Retry-After") != "" || resp.Header.Get("X-RateLimit-Remaining") == "0"
-		return statusError{method, strings.SplitN(path, "?", 2)[0], resp.StatusCode, limited}
+		return statusError{method, strings.SplitN(path, "?", 2)[0], resp.StatusCode, limited, truncate(e.Message, 200)}
 	}
 	if out == nil {
 		return nil
 	}
 	return json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(out)
+}
+
+// truncate bounds a message GitHub sent before it goes into a log line.
+func truncate(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n] + "..."
 }

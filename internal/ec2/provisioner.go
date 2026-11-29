@@ -188,6 +188,9 @@ type Options struct {
 	// Interrupted, when set, is told each spot instance AWS took back while
 	// it ran a runner: the runner's name, and whether its job had started.
 	Interrupted func(runner string, duringJob bool)
+	// Reruns says that Interrupted re-runs a job an interruption failed
+	// (--rerun-interrupted), so the log does not ask a person to.
+	Reruns bool
 	// FellBack, when set, is told each new instance that EC2 placed on
 	// other than the tier's first choice: FallbackMarket, FallbackType or
 	// FallbackSubnet, the first that differs.
@@ -602,7 +605,7 @@ func (w *waiter) spotInterrupted(ip netip.Addr, s instanceState, why string) {
 	duringJob := ip.IsValid() && !r.Job.IsZero() && r.Exited.IsZero()
 	// The waiter's logger already names the runner, instance, type and subnet.
 	w.log.Warn("spot instance interrupted", "reason", why, "state", s.name, "az", w.az, "duringJob", duringJob)
-	if duringJob {
+	if duringJob && !w.p.o.Reruns {
 		w.log.Warn("the runner's job fails at GitHub; re-run it from the run's page (Re-run failed jobs)")
 	}
 	if w.itype != "" && w.subnet != "" {

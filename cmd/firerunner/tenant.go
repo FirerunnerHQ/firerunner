@@ -139,7 +139,7 @@ func (h tenantHooks) jobStarted() func(context.Context, jobidentity.Job) {
 		return h.onJobStarted
 	}
 	return func(ctx context.Context, j jobidentity.Job) {
-		h.rerun.JobOf(j.Runner, j.Repository, j.RunID, j.JobID, false)
+		h.rerun.JobOf(j.Runner, j.Repository, j.RunID, false)
 		if h.onJobStarted != nil {
 			h.onJobStarted(ctx, j)
 		}
@@ -152,7 +152,7 @@ func (h tenantHooks) jobCompleted() func(jobidentity.Job) {
 	if h.rerun == nil {
 		return nil
 	}
-	return func(j jobidentity.Job) { h.rerun.JobOf(j.Runner, j.Repository, j.RunID, j.JobID, true) }
+	return func(j jobidentity.Job) { h.rerun.JobOf(j.Runner, j.Repository, j.RunID, true) }
 }
 
 // interrupted is an EC2 tier's Interrupted: counted in its health, and,
@@ -293,6 +293,7 @@ func (s *shard) ec2Options(t tenant, tier config.Tier, hooks tenantHooks, tracke
 		Launched:    tracker.Launched,
 		FellBack:    tracker.FellBack,
 		Interrupted: hooks.interrupted(tracker),
+		Reruns:      hooks.rerun != nil,
 		PoolState: func(target, ready, warming int) {
 			tracker.SetPool(health.PoolState{Target: target, Ready: ready, Warming: warming})
 		},

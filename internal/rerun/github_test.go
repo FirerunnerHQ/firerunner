@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -25,6 +26,7 @@ type fakeGitHub struct {
 	tokenReq []map[string]any
 	status   map[string]int    // path → status to answer instead
 	headers  map[string]string // set on a non-2xx answer
+	message  string            // the body's message on a non-2xx answer
 	jobs     int               // the attempt's job count
 }
 
@@ -32,7 +34,7 @@ func (f *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	f.requests = append(f.requests, r.Method+" "+r.URL.RequestURI())
 	code := f.status[r.URL.Path]
-	headers, jobs := f.headers, f.jobs
+	headers, jobs, message := f.headers, f.jobs, f.message
 	if r.URL.Path == "/app/installations/42/access_tokens" {
 		var body map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&body)
@@ -44,6 +46,9 @@ func (f *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set(k, v)
 		}
 		w.WriteHeader(code)
+		if message != "" {
+			_ = json.NewEncoder(w).Encode(map[string]string{"message": message})
+		}
 		return
 	}
 	switch {
@@ -51,7 +56,7 @@ func (f *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusCreated)
 		fmt.Fprintf(w, `{"token":"ghs_t","expires_at":%q}`, time.Now().Add(time.Hour).Format(time.RFC3339))
 	case r.URL.Path == "/repos/acme/app/actions/runs/100":
-		fmt.Fprint(w, `{"status":"completed","run_attempt":2}`)
+		fmt.Fprint(w, `{"status":"completed","conclusion":"failure","run_attempt":2}`)
 	case r.URL.Path == "/repos/acme/app/actions/runs/100/attempts/2/jobs":
 		page, _ := strconv.Atoi(r.URL.Query().Get("page"))
 		var out []map[string]any
@@ -60,7 +65,7 @@ func (f *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if i%2 == 0 {
 				c = "failure"
 			}
-			out = append(out, map[string]any{"id": i + 1, "conclusion": c})
+			out = append(out, map[string]any{"id": i + 1, "conclusion": c, "runner_name": fmt.Sprintf("r%d", i+1)})
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"total_count": jobs, "jobs": out})
 	case r.Method == http.MethodPost:
@@ -100,10 +105,10 @@ func TestGitHubTokenIsScopedAndCached(t *testing.T) {
 	g, f := testClient(t, "")
 	ctx := context.Background()
 	run, err := g.Run(ctx, "acme/app", 100)
-	if err != nil || run != (Run{Completed: true, Attempt: 2}) {
+	if err != nil || run != (Run{Completed: true, Conclusion: "failure", Attempt: 2}) {
 		t.Fatalf("Run = %+v, %v", run, err)
 	}
-	if err := g.RerunJob(ctx, "acme/app", 7); err != nil {
+	if err := g.RerunFailedJobs(ctx, "acme/app", 100); err != nil {
 		t.Fatal(err)
 	}
 	if len(f.tokenReq) != 1 {
@@ -116,7 +121,7 @@ func TestGitHubTokenIsScopedAndCached(t *testing.T) {
 	want := []string{
 		"POST /app/installations/42/access_tokens",
 		"GET /repos/acme/app/actions/runs/100",
-		"POST /repos/acme/app/actions/jobs/7/rerun",
+		"POST /repos/acme/app/actions/runs/100/rerun-failed-jobs",
 	}
 	if got := f.seen(); !slices.Equal(got, want) {
 		t.Fatalf("requests %q, want %q", got, want)
@@ -140,7 +145,7 @@ func TestGitHubAttemptJobs(t *testing.T) {
 	g, f := testClient(t, "ghp_x")
 	f.jobs = 150
 	jobs, err := g.AttemptJobs(context.Background(), "acme/app", 100, 2)
-	if err != nil || len(jobs) != 150 || jobs[0] != (JobResult{ID: 1, Failed: true}) || jobs[149] != (JobResult{ID: 150}) {
+	if err != nil || len(jobs) != 150 || jobs[0] != (JobResult{ID: 1, Runner: "r1", Conclusion: "failure"}) || jobs[149] != (JobResult{ID: 150, Runner: "r150", Conclusion: "success"}) {
 		t.Fatalf("AttemptJobs = %d jobs (%v...), %v", len(jobs), jobs[:min(2, len(jobs))], err)
 	}
 	if n := len(f.seen()); n != 2 {
@@ -163,23 +168,32 @@ func TestGitHubErrors(t *testing.T) {
 		call      func(*GitHub) error
 		permanent bool
 		gone      bool
+		hint      bool   // the error asks about Actions: write
+		message   string // GitHub's
 	}{
-		{"run not found", "/repos/acme/app/actions/runs/100", 404, nil, "p", runCall, false, true},
-		{"run forbidden", "/repos/acme/app/actions/runs/100", 403, nil, "p", runCall, true, false},
-		{"re-run forbidden", "/repos/acme/app/actions/jobs/7/rerun", 403, nil, "p", rerunCall, true, false},
-		{"re-run unauthorized", "/repos/acme/app/actions/jobs/7/rerun", 401, nil, "p", rerunCall, true, false},
-		{"rate limited", "/repos/acme/app/actions/jobs/7/rerun", 403, map[string]string{"X-RateLimit-Remaining": "0"}, "p", rerunCall, false, false},
-		{"secondary rate limit", "/repos/acme/app/actions/jobs/7/rerun", 403, map[string]string{"Retry-After": "60"}, "p", rerunCall, false, false},
-		{"server error", "/repos/acme/app/actions/jobs/7/rerun", 502, nil, "p", rerunCall, false, false},
-		{"token refused for the repository", "/app/installations/42/access_tokens", 422, nil, "", rerunCall, true, false},
-		{"token server error", "/app/installations/42/access_tokens", 500, nil, "", rerunCall, false, false},
+		{"run not found", "/repos/acme/app/actions/runs/100", 404, nil, "p", runCall, false, true, false, ""},
+		{"run forbidden for the App", "/repos/acme/app/actions/runs/100", 403, nil, "p", runCall, true, false, true, "Resource not accessible by integration"},
+		{"re-run forbidden", "/repos/acme/app/actions/runs/100/rerun-failed-jobs", 403, nil, "p", rerunCall, true, false, true, "Resource not accessible by integration"},
+		{"re-run forbidden for the run itself", "/repos/acme/app/actions/runs/100/rerun-failed-jobs", 403, nil, "p", rerunCall, true, false, false, "Unable to retry this workflow run because it was created over a month ago"},
+		{"re-run unauthorized", "/repos/acme/app/actions/runs/100/rerun-failed-jobs", 401, nil, "p", rerunCall, true, false, true, ""},
+		{"rate limited", "/repos/acme/app/actions/runs/100/rerun-failed-jobs", 403, map[string]string{"X-RateLimit-Remaining": "0"}, "p", rerunCall, false, false, false, ""},
+		{"secondary rate limit", "/repos/acme/app/actions/runs/100/rerun-failed-jobs", 403, map[string]string{"Retry-After": "60"}, "p", rerunCall, false, false, false, ""},
+		{"server error", "/repos/acme/app/actions/runs/100/rerun-failed-jobs", 502, nil, "p", rerunCall, false, false, false, ""},
+		{"token refused for the repository", "/app/installations/42/access_tokens", 422, nil, "", rerunCall, true, false, true, ""},
+		{"token server error", "/app/installations/42/access_tokens", 500, nil, "", rerunCall, false, false, false, ""},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			g, f := testClient(t, c.pat)
-			f.status, f.headers = map[string]int{c.path: c.code}, c.headers
+			f.status, f.headers, f.message = map[string]int{c.path: c.code}, c.headers, c.message
 			err := c.call(g)
 			if err == nil || errors.Is(err, ErrPermanent) != c.permanent || errors.Is(err, ErrGone) != c.gone {
 				t.Fatalf("err %v; want permanent %v, gone %v", err, c.permanent, c.gone)
+			}
+			if got := strings.Contains(err.Error(), "Actions: write"); got != c.hint {
+				t.Fatalf("err %v; want the permission hint %v", err, c.hint)
+			}
+			if !strings.Contains(err.Error(), c.message) {
+				t.Fatalf("err %v does not carry GitHub's message %q", err, c.message)
 			}
 		})
 	}
@@ -190,14 +204,14 @@ func runCall(g *GitHub) error {
 	return err
 }
 
-func rerunCall(g *GitHub) error { return g.RerunJob(context.Background(), "acme/app", 7) }
+func rerunCall(g *GitHub) error { return g.RerunFailedJobs(context.Background(), "acme/app", 100) }
 
 // A malformed repository never reaches GitHub, and the client needs some
 // credentials.
 func TestGitHubRejects(t *testing.T) {
 	g, f := testClient(t, "p")
-	for _, r := range []string{"acme", "/app", "acme/", "acme/app/x", "acme/app?x"} {
-		if err := g.RerunJob(context.Background(), r, 7); !errors.Is(err, ErrPermanent) {
+	for _, r := range []string{"acme", "/app", "acme/", "acme/app/x", "acme/app?x", "acme/..", "ac#me/app"} {
+		if err := g.RerunFailedJobs(context.Background(), r, 100); !errors.Is(err, ErrPermanent) {
 			t.Errorf("repository %q: err %v, want ErrPermanent", r, err)
 		}
 	}

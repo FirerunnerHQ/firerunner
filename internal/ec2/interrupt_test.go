@@ -1,9 +1,12 @@
 package ec2
 
 import (
+	"bytes"
 	"context"
+	"log/slog"
 	"net/http"
 	"net/netip"
+	"strings"
 	"sync"
 	"testing"
 
@@ -50,6 +53,39 @@ func (r *interruptions) got() []bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return append([]bool(nil), r.duringJob...)
+}
+
+// TestLaunch_SpotInterruptionRerunHint: the log asks a person to re-run the
+// job only when firerunner will not (Options.Reruns).
+func TestLaunch_SpotInterruptionRerunHint(t *testing.T) {
+	for _, reruns := range []bool{false, true} {
+		var logs bytes.Buffer
+		var mu sync.Mutex
+		var seen interruptions
+		h := newHarness(t, func(o *Options) {
+			o.EC2.Market = config.MarketSpot
+			o.Interrupted = seen.record
+			o.Reruns = reruns
+			o.Logger = slog.New(slog.NewTextHandler(lockedWriter{mu: &mu, w: &logs}, nil))
+		})
+		errc := h.launch(context.Background())
+		inst := h.instance(t)
+		if code, _ := h.fetch(inst.ip); code != http.StatusOK {
+			t.Fatalf("fetch = %d", code)
+		}
+		h.report(t, inst.ip, "phase=listening")
+		h.report(t, inst.ip, "phase=job")
+		h.f.setStateFor(inst.id, types.InstanceStateNameShuttingDown, "Server.SpotInstanceTermination")
+		if err := waitErr(t, errc); err != nil {
+			t.Fatal(err)
+		}
+		mu.Lock()
+		out := logs.String()
+		mu.Unlock()
+		if hint := strings.Contains(out, "re-run it from the run's page"); hint == reruns {
+			t.Fatalf("reruns %v: the log asks for a manual re-run: %v\n%s", reruns, hint, out)
+		}
+	}
 }
 
 // TestLaunch_SpotInterruption: a spot instance AWS terminates under its runner

@@ -69,9 +69,9 @@ func TestInterruptedJobsReachTheTenantsReruns(t *testing.T) {
 	tracker := health.NewTracker("t")
 	o := s.ec2Options(tenant{Owner: "o"}, tier, hooks, tracker, assigned.New(nil))
 	lc := s.listenerConfig(tenant{Owner: "o"}, tier, hooks, tracker, assigned.New(nil), s.log, nil)
-	lc.OnJobStarted(context.Background(), jobidentity.Job{Runner: "r1", Repository: "acme/app", RunID: 100, JobID: "7"})
-	lc.OnJobCompleted(jobidentity.Job{Runner: "r2", Repository: "acme/app", RunID: 101, JobID: "8"})
-	lc.OnJobStarted(context.Background(), jobidentity.Job{Runner: "r3", Repository: "acme/app", RunID: 102, JobID: "9"})
+	lc.OnJobStarted(context.Background(), jobidentity.Job{Runner: "r1", Repository: "acme/app", RunID: 100, JobID: "3b1b2dfe-0000-5387-0000-000000000007"})
+	lc.OnJobCompleted(jobidentity.Job{Runner: "r2", Repository: "acme/app", RunID: 101, JobID: "3b1b2dfe-0000-5387-0000-000000000008"})
+	lc.OnJobStarted(context.Background(), jobidentity.Job{Runner: "r3", Repository: "acme/app", RunID: 102, JobID: "3b1b2dfe-0000-5387-0000-000000000009"})
 	o.Interrupted("r1", true)
 	o.Interrupted("r2", true)
 	o.Interrupted("r3", false) // idle: no re-run
@@ -110,7 +110,6 @@ func (a *countingRerunAPI) read() []int64 {
 func (a *countingRerunAPI) AttemptJobs(context.Context, string, int64, int) ([]rerun.JobResult, error) {
 	return nil, nil
 }
-func (a *countingRerunAPI) RerunJob(context.Context, string, int64) error        { return nil }
 func (a *countingRerunAPI) RerunFailedJobs(context.Context, string, int64) error { return nil }
 
 // A tenant's job limit also bounds its machines' lives, from launch, so a

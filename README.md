@@ -1138,23 +1138,30 @@ daemon's "job started" log line for the runner's name gives the job's
 (`FR_RERUN_INTERRUPTED`, off by default), firerunner does that re-run itself.
 GitHub re-runs a job only once its whole run has completed, so firerunner
 checks the run every minute, then every 5 minutes after half an hour, and
-gives up after 24 hours. On the run's latest attempt:
+gives up after 24 hours. GitHub's messages name a job by an ID of their own,
+so firerunner finds the interrupted job in the run's latest attempt by its
+runner's name. Then it re-runs the run's failed jobs, as **Re-run failed jobs**
+does: the interrupted job, any jobs a fail-fast matrix cancelled because of it,
+and their dependents.
 
-- If one of the jobs a spot interruption failed is there, it re-runs that job.
-- If several are, and no other job failed, it re-runs the run's failed jobs.
-- It re-runs nothing in four cases, and says why in its log:
-  - someone has re-run the run already;
-  - the job did not fail;
-  - the run is at its third attempt, so a job that keeps landing on reclaimed
-    capacity does not loop;
-  - the run also failed on its own, beside several interrupted jobs. A
-    workflow's own failure is not firerunner's to re-run.
+It re-runs nothing in five cases, and says why in its log:
+
+- a person cancelled the run;
+- someone has re-run the run already;
+- the interrupted job did not fail;
+- another job failed on its own (`failure`, `timed_out` or `startup_failure`).
+  A workflow's own failure is not firerunner's to re-run, and the run could not
+  turn green without it;
+- the run is at its third attempt, so a job that keeps landing on reclaimed
+  capacity does not loop.
 
 It needs the GitHub App's repository **Actions: write**, or a PAT that may
 re-run workflows. Each installation token it asks for is scoped to the one
 repository, with Actions write and Metadata read only. `firerunner doctor`
-checks the permission. Pending re-runs are held in memory, so a restart drops
-them, and those jobs need the manual re-run.
+checks the permission. Pending re-runs are held in memory, so they are dropped
+when the process restarts, when a tenant restarts or its catalog reloads, and
+when a busy runner is handed to another shard. Those jobs need the manual
+re-run.
 
 **Flags:**
 
