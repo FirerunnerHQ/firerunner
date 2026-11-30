@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"testing"
 	"time"
@@ -353,5 +354,64 @@ func TestCheckDoesNotSweep(t *testing.T) {
 	r.Check(context.Background())
 	if off.listed != 0 {
 		t.Fatalf("Check listed runners %d time(s)", off.listed)
+	}
+}
+
+// A lasting drift is logged when it starts, again only every DriftLogEvery,
+// at once when its kind changes, and once when it clears; health has it on
+// every tick.
+func TestDriftLogIsRateLimited(t *testing.T) {
+	c := newClock()
+	ss := &fakeScaleSet{ok: true, stats: Stats{Registered: 5}, at: c.t}
+	rn := &fakeRunners{running: 2}
+	var buf strings.Builder
+	tr := health.NewTracker("t")
+	r := New(ss, rn, nil, Options{Health: tr, DriftLogEvery: 10 * time.Minute, StuckAfter: 10 * time.Second,
+		Logger: slog.New(slog.NewTextHandler(&buf, nil))})
+	r.now = c.now
+	tick := func() { c.advance(10 * time.Second); r.Check(context.Background()) }
+	warns := func() int { return strings.Count(buf.String(), `level=WARN msg="scale set drift" `) }
+
+	r.Check(context.Background())
+	ss.at = ss.at.Add(3 * time.Minute) // a later message confirms the gap
+	tick()
+	if warns() != 1 || tr.Snapshot().Drift == "" {
+		t.Fatalf("start: %d warnings, drift %q\n%s", warns(), tr.Snapshot().Drift, buf.String())
+	}
+	for range 59 { // 9m50s more of the same drift
+		tick()
+		if tr.Snapshot().Drift == "" {
+			t.Fatal("health lost the drift between logs")
+		}
+	}
+	if warns() != 1 {
+		t.Fatalf("logged %d times within DriftLogEvery\n%s", warns(), buf.String())
+	}
+	tick()
+	if warns() != 2 || !strings.Contains(buf.String(), "lasted=10m0s") {
+		t.Fatalf("after DriftLogEvery: %d warnings\n%s", warns(), buf.String())
+	}
+
+	// A new kind is logged at once.
+	ss.stats.Available = 1
+	tick()
+	tick()
+	if warns() != 3 || !strings.Contains(buf.String(), "unacquired") {
+		t.Fatalf("new kind: %d warnings\n%s", warns(), buf.String())
+	}
+
+	// Clearing is logged once, at Info, and a later drift starts afresh.
+	ss.stats = Stats{}
+	tick()
+	tick()
+	if n := strings.Count(buf.String(), `level=INFO msg="scale set drift cleared"`); n != 1 {
+		t.Fatalf("cleared logged %d times\n%s", n, buf.String())
+	}
+	ss.stats.Registered = 5
+	tick()
+	ss.at = ss.at.Add(3 * time.Minute)
+	tick()
+	if warns() != 4 || !strings.HasSuffix(strings.TrimSpace(buf.String()), "lasted=0s") {
+		t.Fatalf("a new drift: %d warnings\n%s", warns(), buf.String())
 	}
 }
