@@ -8,6 +8,24 @@ and this project adheres to
 
 ## [Unreleased]
 
+## [0.1.37] - 2026-11-30
+
+### Added
+
+- `--rerun-interrupted` (`FR_RERUN_INTERRUPTED`, off by default): firerunner re-runs a job that failed because AWS took back its spot instance. You no longer need to click **Re-run failed jobs**.
+  - GitHub re-runs a job only once its whole run has completed, so firerunner waits for the run, for up to 24 hours.
+  - It re-runs the run's failed jobs, as **Re-run failed jobs** does, so the jobs a fail-fast matrix cancelled come back too.
+  - It re-runs nothing in five cases, and its log says which: a person cancelled the run, someone re-ran it already, the job did not fail, another job failed on its own, or the run is at its third attempt.
+  - It needs the GitHub App's repository **Actions: write** permission, or a PAT that may re-run workflows. `firerunner doctor` checks for it.
+  - Pending re-runs are held in memory, so a restart, a tenant reload or a hand-off to another shard drops them.
+
+### Fixed
+
+- When a runner's machine ends before the runner starts a job, firerunner now deregisters the runner at GitHub right away. Causes include a spot instance AWS takes back from a hot runner, a crash, or a boot that fails after registering.
+  - A runner that had connected could otherwise still be assigned a job, which then waited minutes before GitHub gave it to another runner.
+  - Before, only the offline-runner sweep (`--runner-sweep`) removed such runners, and later.
+  - Removals run one at a time per tier and stop at shutdown.
+
 ## [0.1.36] - 2026-11-27
 
 ### Added
@@ -888,7 +906,8 @@ separately.
 - `firerunner migrate`, which opens a pull request moving a repository's jobs
   onto firerunner.
 
-[Unreleased]: https://github.com/FirerunnerHQ/firerunner/compare/v0.1.36...HEAD
+[Unreleased]: https://github.com/FirerunnerHQ/firerunner/compare/v0.1.37...HEAD
+[0.1.37]: https://github.com/FirerunnerHQ/firerunner/releases/tag/v0.1.37
 [0.1.36]: https://github.com/FirerunnerHQ/firerunner/releases/tag/v0.1.36
 [0.1.35]: https://github.com/FirerunnerHQ/firerunner/releases/tag/v0.1.35
 [0.1.34]: https://github.com/FirerunnerHQ/firerunner/releases/tag/v0.1.34
