@@ -102,6 +102,9 @@ type shard struct {
 	// endAll ends what an owner left on EC2; nil is ec2Client.EndAll.
 	// Tests replace it.
 	endAll func(ctx context.Context, o ec2.ReaperOptions, why string) (ec2.ReapReport, error)
+	// reap runs a reaper until ctx ends; nil is ec2Client.NewReaper's Run.
+	// Tests replace it.
+	reap func(ctx context.Context, o ec2.ReaperOptions)
 	// tenantListed, with the tenants in the job store, reports whether a
 	// tenant id is listed there now: a removal ends no machine by its owner
 	// tag once it is, as they are a run's of the id listed again.
@@ -599,6 +602,7 @@ func (s *shard) runTenant(ctx context.Context, cur func() config.Tenant, served 
 	if len(et.Tiers) == 0 {
 		s.log.Error("tenant not served: none of its tiers is within its limits", "tenant", et.ID, "limits", et.Limits.String())
 		live.skip(et, "none of its tiers is within its limits")
+		s.reapUnserved(ctx, et, s.log.With("tenant", et.ID))
 		<-ctx.Done()
 		return
 	}
@@ -646,8 +650,38 @@ func (s *shard) loop(get func() tenant, live *liveTenants) *tenantLoop {
 				st.close(context.WithoutCancel(ctx))
 			}
 		},
+		idle: func(ctx context.Context) {
+			t := get()
+			s.reapUnserved(ctx, t, s.log.With("tenant", t.ID))
+		},
 		live: live, log: s.log, min: tenantRetryMin, max: tenantRetryMax,
 	}
+}
+
+// reapUnserved runs t's reaper until ctx ends, while this shard holds t but
+// serves none of its tiers: skipped, or between the tries of a start that
+// fails. Only a running provisioner or reaper ends a machine at its
+// lifetime, so the hot runners a crashed run left would otherwise outlive
+// every process. With no scale set to ask, it deregisters no runner: an
+// orphan ends at the tenant's lifetime, or at once while it is suspended.
+// Its tiers keep their stopped pools; a skipped tenant lists none.
+func (s *shard) reapUnserved(ctx context.Context, t tenant, log *slog.Logger) {
+	if s.cfg.EC2Reaper == "off" {
+		return
+	}
+	reap := s.reap
+	if reap == nil {
+		if s.ec2Client == nil {
+			return
+		}
+		reap = func(ctx context.Context, o ec2.ReaperOptions) { s.ec2Client.NewReaper(o).Run(ctx) }
+	}
+	o := reaperOptions(s.cfg, t.Owner, nil, nil, log)
+	o.Remove = nil
+	o.PooledTiers = tenantPooledTiers(t.Tiers)
+	o.MaxLifetime = tenantReaperLifetime(o.MaxLifetime, t)
+	o.Suspended = s.suspension(t.ID)
+	reap(ctx, o)
 }
 
 // removeLeftovers deletes, by name, the scale sets a removed tenant's tiers
@@ -1419,7 +1453,10 @@ type tenantLoop struct {
 	// stop is given the loop's context, whose cause says why it ended.
 	stop func(ctx context.Context, st *servedTenant)
 	// served, when set, is called with each start once it is served.
-	served   func(st *servedTenant)
+	served func(st *servedTenant)
+	// idle, when set, runs while the loop waits to try again, until its
+	// context ends; the next try starts once it has returned.
+	idle     func(ctx context.Context)
 	live     *liveTenants
 	log      *slog.Logger
 	min, max time.Duration
@@ -1434,13 +1471,34 @@ func (l *tenantLoop) run(ctx context.Context) {
 		}
 		l.log.Error("tenant stopped; trying again", "tenant", l.id, "err", err, "in", wait)
 		l.live.wait(l.id, err, wait)
-		select {
-		case <-ctx.Done():
+		if !l.pause(ctx, wait) {
 			return
-		case <-time.After(wait):
 		}
 		wait = min(wait*2, l.max)
 	}
+}
+
+// pause waits d, running idle meanwhile, and reports whether ctx lives on.
+func (l *tenantLoop) pause(ctx context.Context, d time.Duration) bool {
+	pctx, cancel := context.WithTimeout(ctx, d)
+	defer cancel()
+	if l.idle != nil {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			// One tenant's bug stays with it: the wait goes on, and the
+			// next try starts as it would.
+			defer func() {
+				if p := recover(); p != nil {
+					_ = recovered(p, fmt.Sprintf("tenant %q idle", l.id), l.log)
+				}
+			}()
+			l.idle(pctx)
+		}()
+		defer func() { <-done }()
+	}
+	<-pctx.Done()
+	return ctx.Err() == nil
 }
 
 // try serves the tenant until it stops, and resets the wait if it served for

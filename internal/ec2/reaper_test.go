@@ -211,6 +211,22 @@ func TestReaper_PoolInstanceFailingItsMAC(t *testing.T) {
 	}
 }
 
+// With no Remove, as for a tenant no scale set serves, a running orphan is
+// never deregistered: it is left until MaxLifetime ends it.
+func TestReaper_NoRemoveLeavesOrphansToTheLifetime(t *testing.T) {
+	f := newFakeEC2(t)
+	idle := f.put(job("idle-runner"), types.InstanceStateNameRunning, old, false)
+	aged := f.put(job("aged-runner"), types.InstanceStateNameRunning, time.Now().Add(-7*time.Hour), false)
+	r, c := reaperFor(f, &githubRunners{}, func(o *ReaperOptions) { o.Remove = nil })
+	f.signRunner(c, idle)
+	f.signRunner(c, aged)
+	rep, err := r.Sweep(context.Background())
+	if err != nil || f.state(idle) != types.InstanceStateNameRunning || f.state(aged) != types.InstanceStateNameShuttingDown ||
+		!slices.Equal(rep.Instances, []string{aged}) {
+		t.Fatalf("err %v, idle %q, aged %q, report %+v", err, f.state(idle), f.state(aged), rep)
+	}
+}
+
 func TestReaper_MaxLifetimeEndsEvenABusyOrphan(t *testing.T) {
 	f := newFakeEC2(t)
 	id := f.put(job("stuck"), types.InstanceStateNameRunning, time.Now().Add(-7*time.Hour), false)
