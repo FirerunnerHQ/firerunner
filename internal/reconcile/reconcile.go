@@ -88,7 +88,12 @@ type Options struct {
 	OfflineEvery  time.Duration
 	OfflineDryRun bool
 	// Tick is how often the reconciler looks (default 10s).
-	Tick   time.Duration
+	Tick time.Duration
+	// DriftLogEvery is how often a drift that lasts is logged again
+	// (default 10m). It is logged when it starts or changes kind, and once
+	// when it clears; health holds the current drift for status and doctor.
+	DriftLogEvery time.Duration
+	// Health holds the current statistics and drift.
 	Health *health.Tracker
 	Logger *slog.Logger
 }
@@ -106,6 +111,11 @@ type Reconciler struct {
 	lastRecycle      time.Time
 	lastLostCheck    time.Time
 	overRegisteredAt time.Time
+	// The drift last logged: its kinds, since when it has lasted, and when
+	// it was last logged.
+	driftKinds    string
+	driftSince    time.Time
+	driftLoggedAt time.Time
 	// offline holds the untracked offline runners sweeps have found, by
 	// name; only the sweep loop touches it.
 	offline map[string]*sighting
@@ -130,6 +140,7 @@ func New(ss ScaleSet, runners Runners, lookup Lookup, o Options) *Reconciler {
 	def(&o.RegisteredGrace, 3*time.Minute)
 	def(&o.OfflineEvery, 5*time.Minute)
 	def(&o.Tick, 10*time.Second)
+	def(&o.DriftLogEvery, 10*time.Minute)
 	log := o.Logger
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
@@ -163,7 +174,7 @@ func (r *Reconciler) Check(ctx context.Context) {
 	}
 	now := r.now()
 	tracked := r.runners.Running()
-	var drift []string
+	var drift, kinds []string
 
 	// Jobs GitHub holds for this scale set that nobody acquired.
 	if st.Available > 0 {
@@ -173,6 +184,7 @@ func (r *Reconciler) Check(ctx context.Context) {
 		waited := now.Sub(r.availableSince)
 		if waited >= r.o.StuckAfter {
 			drift = append(drift, fmt.Sprintf("%d job(s) available but unacquired for %s", st.Available, waited.Round(time.Second)))
+			kinds = append(kinds, "unacquired")
 			if r.lastRecycle.IsZero() || now.Sub(r.lastRecycle) >= r.o.RecycleEvery {
 				// No live session (reconnecting): nothing was recycled, and
 				// the next tick tries again.
@@ -199,6 +211,7 @@ func (r *Reconciler) Check(ctx context.Context) {
 		}
 		if at.Sub(r.overRegisteredAt) >= r.o.RegisteredGrace {
 			drift = append(drift, fmt.Sprintf("GitHub lists %d registered runner(s), firerunner tracks %d", st.Registered, tracked))
+			kinds = append(kinds, "over-registered")
 		}
 	} else {
 		r.overRegisteredAt = time.Time{}
@@ -226,9 +239,28 @@ func (r *Reconciler) Check(ctx context.Context) {
 		})
 		r.o.Health.SetDrift(strings.Join(drift, "; "))
 	}
-	if len(drift) > 0 {
-		r.log.Warn("scale set drift", "drift", strings.Join(drift, "; "))
+	r.logDrift(now, strings.Join(kinds, ","), strings.Join(drift, "; "))
+}
+
+// logDrift logs a drift when it starts or changes kind, again every
+// DriftLogEvery while it lasts, and once when it clears. A quiet scale set
+// keeps GitHub's last statistics, so one drift can last for hours; logging
+// it every tick buried every other warning.
+func (r *Reconciler) logDrift(now time.Time, kinds, drift string) {
+	switch {
+	case kinds == "":
+		if r.driftKinds != "" {
+			r.log.Info("scale set drift cleared", "lasted", now.Sub(r.driftSince).Round(time.Second))
+		}
+		r.driftKinds = ""
+		return
+	case r.driftKinds == "":
+		r.driftSince = now
+	case kinds == r.driftKinds && now.Sub(r.driftLoggedAt) < r.o.DriftLogEvery:
+		return
 	}
+	r.driftKinds, r.driftLoggedAt = kinds, now
+	r.log.Warn("scale set drift", "drift", drift, "lasted", now.Sub(r.driftSince).Round(time.Second))
 }
 
 // offlineLoop sweeps at a random point in the first interval, then every
