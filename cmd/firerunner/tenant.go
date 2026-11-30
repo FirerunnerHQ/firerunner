@@ -1486,6 +1486,13 @@ func (l *tenantLoop) pause(ctx context.Context, d time.Duration) bool {
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
+			// One tenant's bug stays with it: the wait goes on, and the
+			// next try starts as it would.
+			defer func() {
+				if p := recover(); p != nil {
+					_ = recovered(p, fmt.Sprintf("tenant %q idle", l.id), l.log)
+				}
+			}()
 			l.idle(pctx)
 		}()
 		defer func() { <-done }()

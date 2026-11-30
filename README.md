@@ -261,7 +261,8 @@ operator raises them per installation, and 0 lifts one:
   serves none of its tiers, because none is within its limits or between
   tries of a start that fails, its reaper still sweeps. With no scale set to
   ask, it deregisters no runner, so the machines an earlier run left end at
-  that lifetime rather than never.
+  that lifetime rather than never (with no job limit, at `--max-vm-lifetime`,
+  which must not be 0 for this).
 
 The install's own tiers are not limited unless `--limit-runners`,
 `--limit-vcpu` and `--limit-job-duration` (`FR_LIMIT_*`) say so.
@@ -1043,7 +1044,8 @@ running process tracks, and anything younger than 2 minutes.
 - **A job instance left stopped:** firerunner cancels its spot request and
   terminates it.
 - **A job instance still running:** firerunner asks GitHub to deregister its
-  runner. If GitHub agrees, the runner had no job and the instance is
+  runner (unless no scale set serves its tenant now: it is then left to the
+  lifetime, see the tenants list above). If GitHub agrees, the runner had no job and the instance is
   terminated. If the runner is busy, its job is left to finish; it powers off,
   and the next sweep ends it. This is also how a stop or restart leaves a
   busy runner: the next start finds its instance here. Past

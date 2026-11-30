@@ -603,6 +603,28 @@ func TestTenantLoopIdlesBetweenTries(t *testing.T) {
 	<-done
 }
 
+// A panic in idle is recovered: the loop waits on and tries again.
+func TestTenantLoopIdlePanicIsRecovered(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	tries := 0
+	l := &tenantLoop{
+		id: "t1", live: &liveTenants{}, log: slog.New(slog.DiscardHandler), min: time.Millisecond, max: time.Millisecond,
+		idle: func(context.Context) { panic("idle bug") },
+		start: func(context.Context) (*servedTenant, error) {
+			tries++
+			if tries == 2 {
+				cancel()
+			}
+			return nil, errors.New("no such App")
+		},
+	}
+	l.run(ctx)
+	if tries != 2 {
+		t.Fatalf("tries = %d, want a second try after idle panicked", tries)
+	}
+}
+
 // A tenant this shard holds but does not serve, none of its tiers being
 // within its limits, has its reaper run until it ends: the hot runners a
 // crashed run left end at the tenant's lifetime, not never. With no scale
