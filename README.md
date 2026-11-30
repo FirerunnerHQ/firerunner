@@ -257,7 +257,11 @@ operator raises them per installation, and 0 lifts one:
   list lives its job limit plus 30 minutes plus 15 minutes, hot or not, and
   its reaper allows the same; a hot runner idle 30 minutes is replaced, one a
   tier at a time, so a job it takes still runs to its limit. An idle runner's
-  spot interruption fails no job.
+  spot interruption fails no job. While a daemon holds an installation but
+  serves none of its tiers, because none is within its limits or between
+  tries of a start that fails, its reaper still sweeps. With no scale set to
+  ask, it deregisters no runner, so the machines an earlier run left end at
+  that lifetime rather than never.
 
 The install's own tiers are not limited unless `--limit-runners`,
 `--limit-vcpu` and `--limit-job-duration` (`FR_LIMIT_*`) say so.

@@ -556,6 +556,124 @@ func TestTenantLoopEndsATriesContext(t *testing.T) {
 	}
 }
 
+// Between the tries of a tenant that fails to start, idle runs (its reaper),
+// and it has returned before the next try starts; it does not run while the
+// tenant is served.
+func TestTenantLoopIdlesBetweenTries(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var idling atomic.Int32
+	idled := make(chan struct{}, 4)
+	serving := make(chan bool, 1)
+	tries := 0
+	l := &tenantLoop{
+		id: "t1", live: &liveTenants{}, log: slog.New(slog.DiscardHandler), min: 20 * time.Millisecond, max: 20 * time.Millisecond,
+		idle: func(ctx context.Context) {
+			idling.Add(1)
+			defer idling.Add(-1)
+			idled <- struct{}{}
+			<-ctx.Done()
+		},
+		start: func(context.Context) (*servedTenant, error) {
+			tries++
+			if idling.Load() != 0 {
+				t.Error("a try started while idle still ran")
+			}
+			if tries < 3 {
+				return nil, errors.New("no such App")
+			}
+			return &servedTenant{t: tenant{ID: "t1"}}, nil
+		},
+		serve: func(ctx context.Context, _ context.CancelFunc, _ *servedTenant, _ func()) error {
+			serving <- idling.Load() == 0
+			<-ctx.Done()
+			return nil
+		},
+		stop: func(context.Context, *servedTenant) {},
+	}
+	done := make(chan struct{})
+	go func() { l.run(ctx); close(done) }()
+	if !<-serving {
+		t.Fatal("idle ran while the tenant was served")
+	}
+	if n := len(idled); n != 2 {
+		t.Fatalf("idle ran %d times for 2 failed tries", n)
+	}
+	cancel()
+	<-done
+}
+
+// A tenant this shard holds but does not serve, none of its tiers being
+// within its limits, has its reaper run until it ends: the hot runners a
+// crashed run left end at the tenant's lifetime, not never. With no scale
+// set, it deregisters no runner, and keeps no pool.
+func TestSkippedTenantIsReaped(t *testing.T) {
+	type call struct {
+		o   ec2.ReaperOptions
+		end <-chan struct{}
+	}
+	calls := make(chan call, 1)
+	s := &shard{cfg: &config.Config{AppClientID: "Iv1", EC2Reaper: "on"}, log: slog.New(slog.DiscardHandler)}
+	s.cfg.Firecracker.MaxVMLifetime = 6 * time.Hour
+	s.reap = func(ctx context.Context, o ec2.ReaperOptions) {
+		calls <- call{o, ctx.Done()}
+		<-ctx.Done()
+	}
+	id := int64(42)
+	hour := config.Duration(time.Hour)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.runTenant(ctx, func() config.Tenant {
+			return config.Tenant{ID: "acme", URL: "https://github.com/acme", InstallationID: 7, Tiers: []string{"unknown"},
+				RunnerGroup: "firerunner", RunnerGroupID: &id, Limits: &config.TenantLimits{MaxJobDuration: &hour}}
+		}, nil, &liveTenants{}, "base", nil)
+	}()
+	c := <-calls
+	if c.o.Owner != "base/acme" || c.o.Remove != nil || len(c.o.PooledTiers) != 0 ||
+		c.o.MaxLifetime != time.Hour+tenantHotIdle+jobLifetimeSlack || c.o.Suspended == nil {
+		t.Fatalf("reaper options: %+v", c.o)
+	}
+	select {
+	case <-c.end:
+		t.Fatal("the reaper ended while the tenant was still held")
+	default:
+	}
+	cancel()
+	<-done
+}
+
+// reapUnserved keeps a tenant's stopped pools while it waits to try again,
+// and runs nothing with the reaper off.
+func TestReapUnservedOptions(t *testing.T) {
+	var got []ec2.ReaperOptions
+	s := &shard{cfg: &config.Config{EC2Reaper: "on"}, log: slog.New(slog.DiscardHandler)}
+	s.reap = func(_ context.Context, o ec2.ReaperOptions) { got = append(got, o) }
+	ten := tenant{ID: "acme", Owner: "base/acme", Tiers: []config.Tier{
+		{Name: "ec2", Provisioner: "ec2"}, {Name: "fc", Provisioner: "firecracker"}}}
+	s.reapUnserved(context.Background(), ten, s.log)
+	if len(got) != 1 || !got[0].PooledTiers["ec2"] || got[0].PooledTiers["fc"] || got[0].Remove != nil || got[0].Owner != "base/acme" {
+		t.Fatalf("options: %+v", got)
+	}
+	s.cfg.EC2Reaper = "off"
+	s.reapUnserved(context.Background(), ten, s.log)
+	if len(got) != 1 {
+		t.Fatal("reaped with the reaper off")
+	}
+
+	// A shard's tenant loop reaps the tenant as listed now while it waits.
+	s.cfg.EC2Reaper = "on"
+	l := s.loop(func() tenant { return ten }, &liveTenants{})
+	if l.idle == nil {
+		t.Fatal("the tenant loop reaps nothing while it waits")
+	}
+	l.idle(context.Background())
+	if len(got) != 2 || got[1].Owner != "base/acme" || !got[1].PooledTiers["ec2"] {
+		t.Fatalf("loop's idle options: %+v", got)
+	}
+}
+
 func trackerNames(l *liveTenants) string {
 	names := []string{}
 	for _, tr := range l.trackers() {

@@ -28,7 +28,9 @@ type ReaperOptions struct {
 	// TagPoolMAC). Pool instances of any other tier (its pool was
 	// configured away), and ones whose MAC fails, are reaped.
 	PooledTiers map[string]bool
-	// Remove deregisters a runner before its instance is reaped.
+	// Remove deregisters a runner before its instance is reaped. Nil, as
+	// for a tenant no scale set serves, deregisters none: a running orphan
+	// then ends only past MaxLifetime, or while Suspended says so.
 	Remove RemoveRunner
 	// MaxLifetime reaps a running instance this old even if its runner is
 	// busy; 0 disables.
@@ -342,7 +344,7 @@ func (r *Reaper) judge(ctx context.Context, i types.Instance, now time.Time, sig
 				return
 			}
 		}
-		if runner == "" {
+		if runner == "" || r.o.Remove == nil {
 			return // nothing to ask GitHub; MaxLifetime ends it
 		}
 		// Anyone who may tag an instance can write a runner tag: on one of
