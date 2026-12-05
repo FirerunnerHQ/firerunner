@@ -29,13 +29,14 @@ type fakeGitHub struct {
 	headers  map[string]string // set on a non-2xx answer
 	message  string            // the body's message on a non-2xx answer
 	jobs     int               // the attempt's job count
+	actions  string            // the installation's actions permission
 }
 
 func (f *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	f.requests = append(f.requests, r.Method+" "+r.URL.RequestURI())
 	code := f.status[r.URL.Path]
-	headers, jobs, message := f.headers, f.jobs, f.message
+	headers, jobs, message, actions := f.headers, f.jobs, f.message, f.actions
 	if r.URL.Path == "/app/installations/42/access_tokens" {
 		var body map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&body)
@@ -53,6 +54,12 @@ func (f *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch {
+	case r.URL.Path == "/app/installations/42" && r.Method == http.MethodGet:
+		perms := map[string]string{"metadata": "read"}
+		if actions != "" {
+			perms["actions"] = actions
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"id": 42, "permissions": perms})
 	case r.URL.Path == "/app/installations/42/access_tokens":
 		w.WriteHeader(http.StatusCreated)
 		fmt.Fprintf(w, `{"token":"ghs_t","expires_at":%q}`, time.Now().Add(time.Hour).Format(time.RFC3339))
@@ -98,6 +105,48 @@ func testClient(t *testing.T, pat string) (*GitHub, *fakeGitHub) {
 	}
 	g.base, g.client = srv.URL, srv.Client()
 	return g, f
+}
+
+// Permitted reads the installation's permissions as the App: only actions
+// write passes. A permission the installation has not accepted, or no
+// installation, is permanent; a server error is not; a PAT asks nothing.
+func TestGitHubPermitted(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name      string
+		actions   string
+		status    int
+		permanent bool
+		ok        bool
+	}{
+		{name: "write", actions: "write", ok: true},
+		{name: "read", actions: "read", permanent: true},
+		{name: "none", permanent: true},
+		{name: "no installation", status: http.StatusNotFound, permanent: true},
+		{name: "server error", status: http.StatusBadGateway},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g, f := testClient(t, "")
+			f.actions = tc.actions
+			if tc.status != 0 {
+				f.status = map[string]int{"/app/installations/42": tc.status}
+			}
+			err := g.Permitted(ctx)
+			if (err == nil) != tc.ok || errors.Is(err, ErrPermanent) != tc.permanent {
+				t.Fatalf("Permitted() = %v; want ok %v, permanent %v", err, tc.ok, tc.permanent)
+			}
+			if tc.name == "read" && !strings.Contains(err.Error(), "accept the App's new permissions") {
+				t.Fatalf("Permitted() = %v; want it to say what to do", err)
+			}
+			if got := f.seen(); !slices.Equal(got, []string{"GET /app/installations/42"}) {
+				t.Fatalf("requests %q", got)
+			}
+		})
+	}
+	g, f := testClient(t, "ghp_x")
+	if err := g.Permitted(ctx); err != nil || len(f.seen()) != 0 {
+		t.Fatalf("with a PAT: Permitted() = %v after %q; want nil and no request", err, f.seen())
+	}
 }
 
 // An App's token is scoped to the one repository, with actions write and

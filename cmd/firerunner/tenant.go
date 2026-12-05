@@ -203,6 +203,8 @@ type servedTenant struct {
 	scheds      []*scheduler.Scheduler
 	runnerList  *ghrunners.Client
 	reaperState func() *health.Reaper
+	// rerun re-runs the jobs a spot interruption failed; nil when off.
+	rerun *rerun.Watcher
 	// bound is the tenant's limit on runners across its tiers.
 	bound *scheduler.Tenant
 }
@@ -869,6 +871,7 @@ func (s *shard) start(ctx context.Context, t tenant, hooks tenantHooks) (_ *serv
 			log.Warn("re-running interrupted jobs disabled", "err", err)
 		} else {
 			hooks.rerun = rerun.New(rerun.Options{API: api, Logger: log})
+			st.rerun = hooks.rerun
 		}
 	}
 
@@ -1217,6 +1220,9 @@ func (st *servedTenant) health(states tenantstate.States) health.Tenant {
 	case why != "":
 		h.State, h.Reason = "held", why
 	}
+	if st.rerun != nil {
+		h.RerunRefused = st.rerun.Refused()
+	}
 	return h
 }
 
@@ -1312,7 +1318,7 @@ func (l *liveTenants) tenants(states tenantstate.States, flags tenantstate.Flags
 		}
 	}
 	slices.SortStableFunc(out, func(a, b health.Tenant) int { return strings.Compare(a.ID, b.ID) })
-	if len(out) == 1 && out[0].ID == "" && out[0].Limits == (health.Limits{JobDuration: "0s"}) && len(out[0].Refused) == 0 && out[0].State == "" && out[0].Flag == nil {
+	if len(out) == 1 && out[0].ID == "" && out[0].Limits == (health.Limits{JobDuration: "0s"}) && len(out[0].Refused) == 0 && out[0].State == "" && out[0].Flag == nil && out[0].RerunRefused == "" {
 		return nil
 	}
 	return out

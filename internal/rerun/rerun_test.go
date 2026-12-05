@@ -423,3 +423,95 @@ func TestRunStopsWithItsContext(t *testing.T) {
 		t.Fatal("Run did not return after its context ended")
 	}
 }
+
+// permitAPI is a fakeAPI that is also a Permitter, answering in turn.
+type permitAPI struct {
+	*fakeAPI
+	pmu     sync.Mutex
+	answers []error
+	asked   int
+}
+
+func (p *permitAPI) Permitted(context.Context) error {
+	p.pmu.Lock()
+	defer p.pmu.Unlock()
+	err := p.answers[min(p.asked, len(p.answers)-1)]
+	p.asked++
+	return err
+}
+
+func (p *permitAPI) askedTimes() int {
+	p.pmu.Lock()
+	defer p.pmu.Unlock()
+	return p.asked
+}
+
+// A refusal shows in Refused, is asked again only after RefusedEvery, and
+// clears once GitHub permits. An answer it cannot give leaves the refusal and
+// is asked again after Poll.
+func TestWatcherTracksWhetherReRunsArePermitted(t *testing.T) {
+	refused := fmt.Errorf("%w: installation 9 grants actions: %q", ErrPermanent, "read")
+	api := &permitAPI{fakeAPI: &fakeAPI{}, answers: []error{refused, errors.New("timeout"), nil, nil}}
+	clk := &clock{now: time.Unix(1_800_000_000, 0)}
+	var log bytes.Buffer
+	w := New(Options{API: api, Now: clk.Now, Poll: time.Minute, RefusedEvery: 10 * time.Minute, PermitEvery: time.Hour,
+		Logger: slog.New(slog.NewTextHandler(&log, nil))})
+	ctx := context.Background()
+
+	w.checkPermitted(ctx)
+	if got := w.Refused(); got != refused.Error() {
+		t.Fatalf("Refused() = %q, want %q", got, refused)
+	}
+	if !strings.Contains(log.String(), "GitHub will refuse") {
+		t.Fatalf("no warning logged: %s", log.String())
+	}
+	clk.add(9 * time.Minute)
+	w.checkPermitted(ctx)
+	if n := api.askedTimes(); n != 1 {
+		t.Fatalf("asked %d times before RefusedEvery passed, want 1", n)
+	}
+	clk.add(time.Minute) // RefusedEvery: asked again, cannot tell
+	w.checkPermitted(ctx)
+	if n, got := api.askedTimes(), w.Refused(); n != 2 || got != refused.Error() {
+		t.Fatalf("after a failed check: asked %d, Refused() = %q; want 2 and the refusal kept", n, got)
+	}
+	clk.add(time.Minute) // Poll: asked again, now permitted
+	w.checkPermitted(ctx)
+	if n, got := api.askedTimes(), w.Refused(); n != 3 || got != "" {
+		t.Fatalf("once permitted: asked %d, Refused() = %q; want 3 and empty", n, got)
+	}
+	if !strings.Contains(log.String(), "permits the re-runs") {
+		t.Fatalf("no recovery logged: %s", log.String())
+	}
+	clk.add(59 * time.Minute)
+	w.checkPermitted(ctx)
+	if n := api.askedTimes(); n != 3 {
+		t.Fatalf("asked %d times before PermitEvery passed, want 3", n)
+	}
+}
+
+// Run asks at once, before its first tick.
+func TestRunChecksPermissionAtStart(t *testing.T) {
+	api := &permitAPI{fakeAPI: &fakeAPI{}, answers: []error{fmt.Errorf("%w: no", ErrPermanent)}}
+	w := New(Options{API: api, Poll: time.Hour})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go w.Run(ctx)
+	deadline := time.After(5 * time.Second)
+	for w.Refused() == "" {
+		select {
+		case <-deadline:
+			t.Fatal("Run never checked whether re-runs are permitted")
+		case <-time.After(time.Millisecond):
+		}
+	}
+}
+
+// An API that is not a Permitter is never refused.
+func TestWatcherWithoutPermitterIsNotRefused(t *testing.T) {
+	h := newHarness()
+	h.w.checkPermitted(context.Background())
+	if got := h.w.Refused(); got != "" {
+		t.Fatalf("Refused() = %q, want empty", got)
+	}
+}

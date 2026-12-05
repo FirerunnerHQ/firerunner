@@ -105,6 +105,38 @@ func (g *GitHub) RerunFailedJobs(ctx context.Context, repo string, runID int64) 
 	return g.do(ctx, repo, http.MethodPost, fmt.Sprintf("/actions/runs/%d/rerun-failed-jobs", runID), nil)
 }
 
+// Permitted implements Permitter. A PAT is taken as able: GitHub does not say
+// what one may do. An App's installation must grant actions: write; a new
+// permission on the App counts only once each installation has accepted it.
+func (g *GitHub) Permitted(ctx context.Context) error {
+	if g.pat != "" {
+		return nil
+	}
+	signed, err := g.app.JWT.Token(ctx)
+	if err != nil {
+		return fmt.Errorf("App JWT: %w", err)
+	}
+	var inst struct {
+		Permissions map[string]string `json:"permissions"`
+	}
+	id := g.app.InstallationID
+	err = g.request(ctx, http.MethodGet, fmt.Sprintf("/app/installations/%d", id), signed, nil, &inst)
+	var st statusError
+	switch {
+	case errors.As(err, &st) && st.code == http.StatusUnauthorized:
+		g.app.JWT.Refused(signed)
+		return err
+	case errors.As(err, &st) && st.code == http.StatusNotFound:
+		return fmt.Errorf("%w: the App has no installation %d: %w", ErrPermanent, id, err)
+	case err != nil:
+		return err
+	}
+	if level := inst.Permissions["actions"]; level != "write" {
+		return fmt.Errorf("%w: the App's installation %d grants actions: %q, and a re-run needs write; accept the App's new permissions on the installation (its account's Settings, GitHub Apps)", ErrPermanent, id, level)
+	}
+	return nil
+}
+
 // statusError keeps an unexpected HTTP status, and GitHub's message for it.
 type statusError struct {
 	method, path string

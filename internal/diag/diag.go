@@ -693,6 +693,9 @@ func renderTenants(w io.Writer, tenants []health.Tenant) {
 		for _, why := range t.Refused {
 			fmt.Fprintf(w, "  %s not served %s\n", name, why)
 		}
+		if t.RerunRefused != "" {
+			fmt.Fprintf(w, "  %s: GitHub will REFUSE re-runs of jobs a spot interruption fails: %s\n", name, truncate(t.RerunRefused, 240))
+		}
 	}
 }
 
@@ -923,6 +926,9 @@ func listenerChecks(fc provisioner.FirecrackerConfig, now time.Time) []Check {
 	if c := tenantPanicsCheck(li.File); c != nil {
 		checks = append(checks, *c)
 	}
+	if c := tenantRerunsCheck(li.File); c != nil {
+		checks = append(checks, *c)
+	}
 	if c := reaperUnprovenCheck(li.File); c != nil {
 		checks = append(checks, *c)
 	}
@@ -959,6 +965,24 @@ func tenantPanicsCheck(f health.File) *Check {
 		return nil
 	}
 	c := warn("tenant-panics", "panicked and started again, other tenants unaffected: %s; a bug: report it with the stack in the daemon's log", strings.Join(hit, "; "))
+	return &c
+}
+
+// tenantRerunsCheck warns while GitHub will refuse to re-run a tenant's jobs
+// that a spot interruption fails (--rerun-interrupted): its own App
+// installation, which app-permissions does not read, lacks Actions: write.
+// nil when none is refused.
+func tenantRerunsCheck(f health.File) *Check {
+	var hit []string
+	for _, t := range f.Tenants {
+		if t.RerunRefused != "" {
+			hit = append(hit, fmt.Sprintf("%s (%s)", or(t.ID, "(install)"), truncate(t.RerunRefused, 240)))
+		}
+	}
+	if len(hit) == 0 {
+		return nil
+	}
+	c := warn("tenant-reruns", "GitHub will refuse to re-run the jobs a spot interruption fails, so they need a manual re-run: %s", strings.Join(hit, "; "))
 	return &c
 }
 
