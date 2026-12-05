@@ -132,6 +132,10 @@ type Tenant struct {
 	// Entitlement is what billing last said it may run, and what that
 	// allows now (--entitlements); nil for the install, or when off.
 	Entitlement *Entitlement `json:"entitlement,omitempty"`
+	// RerunRefused says why GitHub will refuse to re-run the jobs a spot
+	// interruption fails (--rerun-interrupted), such as an installation that
+	// has not accepted Actions: write; empty while permitted or unknown.
+	RerunRefused string `json:"rerun_refused,omitempty"`
 }
 
 // Entitlement is a tenant's entitlement record, as last read, and the

@@ -221,6 +221,43 @@ func TestLiveTenantsReportLimits(t *testing.T) {
 	}
 }
 
+// A tenant whose re-runs GitHub will refuse says so in the health file, the
+// install alone included.
+func TestLiveTenantsReportRefusedReruns(t *testing.T) {
+	api := &permitRerunAPI{err: fmt.Errorf("%w: installation 7 grants actions: %q", rerun.ErrPermanent, "read")}
+	w := rerun.New(rerun.Options{API: api, Poll: time.Hour})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go w.Run(ctx)
+	deadline := time.After(5 * time.Second)
+	for w.Refused() == "" {
+		select {
+		case <-deadline:
+			t.Fatal("the watcher never checked")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	l := &liveTenants{}
+	l.add(&servedTenant{t: tenant{}, bound: scheduler.NewTenant("", 0), rerun: w})
+	got := l.tenants(nil, nil)
+	if len(got) != 1 || !strings.Contains(got[0].RerunRefused, `actions: "read"`) {
+		t.Fatalf("tenants = %+v", got)
+	}
+	l = &liveTenants{}
+	l.add(&servedTenant{t: tenant{}, bound: scheduler.NewTenant("", 0), rerun: rerun.New(rerun.Options{API: &countingRerunAPI{}})})
+	if got := l.tenants(nil, nil); got != nil {
+		t.Fatalf("an install whose re-runs are not refused: %+v", got)
+	}
+}
+
+// permitRerunAPI is a rerun API that answers whether re-runs are permitted.
+type permitRerunAPI struct {
+	countingRerunAPI
+	err error
+}
+
+func (a *permitRerunAPI) Permitted(context.Context) error { return a.err }
+
 // A tenant's listener, provisioner and scheduler name it on every job event,
 // as its tiers and runners are named only within it; the install's name
 // none.

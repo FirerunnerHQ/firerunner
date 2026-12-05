@@ -62,6 +62,16 @@ type API interface {
 	RerunFailedJobs(ctx context.Context, repo string, runID int64) error
 }
 
+// Permitter is an API that can say whether its credentials may re-run jobs
+// at all; GitHub implements it. A Watcher asks when it starts and then from
+// time to time, so that a tenant whose re-runs GitHub will refuse shows in
+// status before an interruption finds it out.
+type Permitter interface {
+	// Permitted is nil when re-runs may be made, an ErrPermanent error when
+	// they will be refused, and any other error when it cannot tell now.
+	Permitted(ctx context.Context) error
+}
+
 // ErrGone is an API's answer for a run that no longer exists.
 var ErrGone = errors.New("workflow run not found")
 
@@ -76,6 +86,11 @@ const (
 	DefaultSlowAfter  = 30 * time.Minute
 	DefaultGiveUp     = 24 * time.Hour
 	DefaultMaxAttempt = 3
+	// A Permitter's answer is asked again after DefaultPermitEvery while
+	// re-runs are permitted, and after DefaultRefusedEvery while they are
+	// refused, so that permissions accepted later show soon.
+	DefaultPermitEvery  = 6 * time.Hour
+	DefaultRefusedEvery = 10 * time.Minute
 	// jobMemory is how long a runner's run is remembered after its job
 	// ended (GitHub's JobCompleted for a lost runner can come before the
 	// provisioner sees the interruption), and lostMemory how long an
@@ -106,7 +121,11 @@ type Options struct {
 	SlowAfter  time.Duration
 	GiveUp     time.Duration // after which a pending run is dropped
 	MaxAttempt int           // no re-run of an attempt this high
-	Now        func() time.Time
+	// PermitEvery and RefusedEvery space the checks of an API that is a
+	// Permitter, while re-runs are permitted and while they are refused.
+	PermitEvery  time.Duration
+	RefusedEvery time.Duration
+	Now          func() time.Time
 }
 
 // Watcher joins interrupted runners with their runs and re-runs the jobs.
@@ -118,6 +137,10 @@ type Watcher struct {
 	runners map[string]seenRun   // runner name → the run of its latest job
 	lost    map[string]time.Time // interrupted runners whose run is not known yet
 	runs    map[runKey]*pending
+	// refused is why GitHub will refuse re-runs, as a Permitter last said;
+	// empty while permitted or not known. permitNext is the next check.
+	refused    string
+	permitNext time.Time
 }
 
 type runKey struct {
@@ -153,6 +176,12 @@ func New(o Options) *Watcher {
 	}
 	if o.MaxAttempt <= 0 {
 		o.MaxAttempt = DefaultMaxAttempt
+	}
+	if o.PermitEvery <= 0 {
+		o.PermitEvery = DefaultPermitEvery
+	}
+	if o.RefusedEvery <= 0 {
+		o.RefusedEvery = DefaultRefusedEvery
 	}
 	if o.Now == nil {
 		o.Now = time.Now
@@ -212,13 +241,58 @@ func (w *Watcher) add(runner string, k runKey) {
 func (w *Watcher) Run(ctx context.Context) {
 	t := time.NewTicker(w.o.Poll)
 	defer t.Stop()
+	w.checkPermitted(ctx)
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
+			w.checkPermitted(ctx)
 			w.Step(ctx)
 		}
+	}
+}
+
+// Refused says why GitHub will refuse this Watcher's re-runs, as its API
+// last said; empty while they are permitted, or when the API cannot say.
+func (w *Watcher) Refused() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.refused
+}
+
+// checkPermitted asks an API that is a Permitter whether re-runs may be
+// made, once its next check is due. An answer it cannot give now leaves
+// what it said last, and is asked again after Poll.
+func (w *Watcher) checkPermitted(ctx context.Context) {
+	p, ok := w.o.API.(Permitter)
+	if !ok {
+		return
+	}
+	now := w.o.Now()
+	w.mu.Lock()
+	due := !now.Before(w.permitNext)
+	w.mu.Unlock()
+	if !due {
+		return
+	}
+	err := p.Permitted(ctx)
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	switch {
+	case err == nil:
+		if w.refused != "" {
+			w.log.Info("GitHub permits the re-runs of jobs a spot interruption failed again")
+		}
+		w.refused, w.permitNext = "", now.Add(w.o.PermitEvery)
+	case errors.Is(err, ErrPermanent):
+		if w.refused == "" {
+			w.log.Warn("GitHub will refuse to re-run the jobs a spot interruption fails; they need a manual re-run until this is fixed", "err", err)
+		}
+		w.refused, w.permitNext = err.Error(), now.Add(w.o.RefusedEvery)
+	default:
+		w.log.Debug("could not check whether GitHub permits re-runs; asking again", "err", err)
+		w.permitNext = now.Add(w.o.Poll)
 	}
 }
 

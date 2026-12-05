@@ -1168,8 +1168,14 @@ GitHub cancelled for exceeding its `timeout-minutes` comes back too.
 
 It needs the GitHub App's repository **Actions: write**, or a PAT that may
 re-run workflows. Each installation token it asks for is scoped to the one
-repository, with Actions write and Metadata read only. `firerunner doctor`
-checks the permission. Pending re-runs are held in memory, so they are dropped
+repository, with Actions write and Metadata read only. A permission added to
+an App counts only once each installation has accepted it, in its account's
+**Settings → GitHub Apps**, so with several installations each one must
+accept. `firerunner doctor` checks the install's own installation
+(`app-permissions`). Each tenant's is read when it starts, then every 6 hours,
+or every 10 minutes while it lacks the permission. A tenant whose installation
+lacks it shows in `status`, and doctor warns about it (`tenant-reruns`).
+Pending re-runs are held in memory, so they are dropped
 when the process restarts, when a tenant restarts or its catalog reloads, and
 when a busy runner is handed to another shard. Those jobs need the manual
 re-run.
