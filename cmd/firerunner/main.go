@@ -843,7 +843,7 @@ func healthBreakers(bs []ec2.Breaker) []health.Breaker {
 	var out []health.Breaker
 	for _, b := range bs {
 		out = append(out, health.Breaker{
-			Market: b.Market, Type: b.Type, Subnet: b.Subnet, Reason: b.Reason,
+			Market: b.Market, Type: b.Type, Subnet: b.Subnet, Kind: b.Kind, Reason: b.Reason,
 			Failures: b.Failures, Since: b.Since.UTC(), Until: b.Until.UTC(),
 		})
 	}

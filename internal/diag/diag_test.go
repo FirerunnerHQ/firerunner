@@ -866,6 +866,7 @@ func TestStatusShowsFallbacksAndBreakers(t *testing.T) {
 			{Market: "spot", Type: "c8a.xlarge", Reason: "MaxSpotInstanceCountExceeded", Failures: 2, Since: now, Until: now.Add(90 * time.Second)},
 			{Market: "on-demand", Type: "c7a.xlarge", Subnet: "subnet-a", Reason: "InsufficientInstanceCapacity", Failures: 1, Since: now, Until: now.Add(30 * time.Second)},
 			{Market: "spot", Type: "c7a.xlarge", Subnet: "subnet-b", Reason: "Unsupported", Failures: 1, Since: now.Add(-time.Minute), Until: now.Add(-5 * time.Second)},
+			{Market: "spot", Type: "m8a.large", Subnet: "subnet-c", Kind: "interruption", Reason: "Server.SpotInstanceTermination", Failures: 1, Since: now, Until: now.Add(15 * time.Minute)},
 		}}
 	if err := health.Write(filepath.Join(dir, health.FileName), f); err != nil {
 		t.Fatal(err)
@@ -881,6 +882,7 @@ func TestStatusShowsFallbacksAndBreakers(t *testing.T) {
 		"a spot interruptions: 2 during a job (failed at GitHub; re-run it), 0 before one",
 		"spot c8a.xlarge in every subnet (quota): MaxSpotInstanceCountExceeded, backoff round 2",
 		"on-demand c7a.xlarge in subnet-a: InsufficientInstanceCapacity, backoff round 1",
+		"spot m8a.large in subnet-c: interrupted (Server.SpotInstanceTermination), backoff round 1",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("status missing %q\n%s", want, out)

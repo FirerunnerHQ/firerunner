@@ -392,8 +392,8 @@ func TestLeafTTLCoversTheInstancesLife(t *testing.T) {
 
 func TestHealthBreakersCarryEveryField(t *testing.T) {
 	since, until := time.Unix(100, 0), time.Unix(130, 0)
-	got := healthBreakers([]ec2.Breaker{{Market: "spot", Type: "c8a.xlarge", Subnet: "subnet-a", Reason: "InsufficientInstanceCapacity", Failures: 2, Since: since, Until: until}})
-	want := health.Breaker{Market: "spot", Type: "c8a.xlarge", Subnet: "subnet-a", Reason: "InsufficientInstanceCapacity", Failures: 2, Since: since.UTC(), Until: until.UTC()}
+	got := healthBreakers([]ec2.Breaker{{Market: "spot", Type: "c8a.xlarge", Subnet: "subnet-a", Kind: ec2.BreakerRefusal, Reason: "InsufficientInstanceCapacity", Failures: 2, Since: since, Until: until}})
+	want := health.Breaker{Market: "spot", Type: "c8a.xlarge", Subnet: "subnet-a", Kind: "refusal", Reason: "InsufficientInstanceCapacity", Failures: 2, Since: since.UTC(), Until: until.UTC()}
 	if len(got) != 1 || got[0] != want {
 		t.Fatalf("healthBreakers = %+v, want [%+v]", got, want)
 	}

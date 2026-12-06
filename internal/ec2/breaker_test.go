@@ -2,6 +2,7 @@ package ec2
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -68,6 +69,158 @@ func TestBreakers_QuietOptionStartsOver(t *testing.T) {
 	}
 	if !b.open[o].since.Equal(now) {
 		t.Fatalf("since = %v, want the new refusal", b.open[o].since)
+	}
+}
+
+// An interruption backs its option off from interruptBase, doubling with each
+// one after a backoff ended up to interruptMax; a successful launch there
+// does not end it, as it does a refusal's.
+func TestBreakers_InterruptionBacksOffLongerAndOutlastsASuccess(t *testing.T) {
+	now := time.Unix(1_000_000, 0)
+	b := newBreakers()
+	b.now = func() time.Time { return now }
+	o := option{"spot", "m8a.large", "subnet-a"}
+	for i, want := range []time.Duration{15 * time.Minute, 30 * time.Minute, time.Hour, 2 * time.Hour, 2 * time.Hour} {
+		if i > 0 {
+			now = b.interrupted[o].until // taken back again once the last backoff ended
+		}
+		b.interrupt(o, "Server.SpotInstanceTermination")
+		if got := b.interrupted[o].until.Sub(now); got != want {
+			t.Fatalf("interruption %d: backs off %v, want %v", i+1, got, want)
+		}
+	}
+	b.succeeded(o) // a launch there worked
+	if !b.blocked(o) {
+		t.Fatal("a successful launch ended an interruption's backoff")
+	}
+	if bs := (&Client{breakers: b}).Breakers(); len(bs) != 1 || bs[0].Reason != "Server.SpotInstanceTermination" || bs[0].Failures != 5 {
+		t.Fatalf("breakers = %+v, want the interruption", bs)
+	}
+	now = now.Add(2 * time.Hour)
+	if b.blocked(o) {
+		t.Fatal("still blocked once the backoff passed")
+	}
+	now = now.Add(interruptQuiet + time.Second) // quiet: starts over
+	b.interrupt(o, "Server.SpotInstanceTermination")
+	if got := b.interrupted[o].until.Sub(now); got != interruptBase {
+		t.Fatalf("after a quiet spell an interruption backs off %v, want %v", got, interruptBase)
+	}
+}
+
+// Interruptions while an option backs off (AWS takes several back at once,
+// or keeps taking them) count once, but push the end out by the current step.
+func TestBreakers_InterruptionsWhileBackingOffExtendWithoutDoubling(t *testing.T) {
+	start := time.Unix(1_000_000, 0)
+	now := start
+	b := newBreakers()
+	b.now = func() time.Time { return now }
+	o := option{"spot", "m8a.large", "subnet-a"}
+	for range 4 { // a batch
+		b.interrupt(o, "Server.SpotInstanceTermination")
+	}
+	if tr := b.interrupted[o]; tr.failures != 1 || tr.until.Sub(start) != interruptBase {
+		t.Fatalf("after a batch: %d failures, backoff %v; want 1, %v", tr.failures, tr.until.Sub(start), interruptBase)
+	}
+	now = start.Add(10 * time.Minute)
+	b.interrupt(o, "Server.SpotInstanceTermination")
+	if tr := b.interrupted[o]; tr.failures != 1 || !tr.until.Equal(now.Add(interruptBase)) {
+		t.Fatalf("10 minutes in: %d failures, until +%v; want 1, until 10m+%v", tr.failures, tr.until.Sub(start), interruptBase)
+	}
+	// A refusal while backing off keeps its end: it is only a launch that
+	// chose the option before it opened.
+	b.fail(o, "InsufficientInstanceCapacity")
+	until := b.open[o].until
+	now = now.Add(10 * time.Second)
+	b.fail(o, "InsufficientInstanceCapacity")
+	if !b.open[o].until.Equal(until) {
+		t.Fatalf("a refusal while backing off moved its end from %v to %v", until, b.open[o].until)
+	}
+}
+
+// After an interruption, launches try the option last even once one has
+// launched there.
+func TestLaunch_InterruptedOptionStaysLastAfterALaunchThere(t *testing.T) {
+	h := newHarness(t, func(o *Options) {
+		o.EC2.Market = config.MarketSpot
+		o.EC2.InstanceTypes = []string{"c8a.xlarge"}
+	})
+	h.p.c.breakers.interrupt(option{config.MarketSpot, "c8a.xlarge", "subnet-a"}, "Server.SpotInstanceTermination")
+	h.f.runErrs["c8a.xlarge/subnet-b/*"] = apiErr("InsufficientInstanceCapacity")
+	launchOnce(t, h, "runner-1") // subnet-b refused, so it lands on subnet-a
+	delete(h.f.runErrs, "c8a.xlarge/subnet-b/*")
+	h.f.mu.Lock()
+	h.f.attempts = nil
+	h.f.mu.Unlock()
+	// Both back off now: subnet-b refused, subnet-a interrupted. The refused
+	// one comes first, though subnet-a launched since.
+	launchOnce(t, h, "runner-2")
+	if got, want := h.f.attemptLog(), "c8a.xlarge/subnet-b/spot"; got != want {
+		t.Fatalf("attempts after a launch on the interrupted option = %s, want %s", got, want)
+	}
+}
+
+// Within a market a launch tries options not backing off, then refused ones,
+// then interrupted ones, whatever their configured order.
+func TestLaunch_RefusedOptionsComeBeforeInterruptedOnes(t *testing.T) {
+	h := newHarness(t, func(o *Options) {
+		o.EC2.Market = config.MarketSpotThenOnDemand
+		o.EC2.InstanceTypes = []string{"c8a.xlarge", "c7a.xlarge"}
+	})
+	b := h.p.c.breakers
+	b.interrupt(option{config.MarketSpot, "c8a.xlarge", "subnet-a"}, "Server.SpotInstanceTermination")
+	b.fail(option{config.MarketSpot, "c8a.xlarge", "subnet-b"}, "InsufficientInstanceCapacity")
+	b.fail(option{config.MarketSpot, "c7a.xlarge", "subnet-a"}, "InsufficientInstanceCapacity")
+	h.f.runErrs["*/*/spot"] = apiErr("InsufficientInstanceCapacity")
+	launchOnce(t, h, "runner-1")
+	want := strings.Join([]string{
+		"c7a.xlarge/subnet-b/spot", // not backing off
+		"c8a.xlarge/subnet-b/spot", // refused, in configured order
+		"c7a.xlarge/subnet-a/spot",
+		"c8a.xlarge/subnet-a/spot", // interrupted, last in its market
+		"c8a.xlarge/subnet-a/on-demand",
+	}, " ")
+	if got := h.f.attemptLog(); got != want {
+		t.Fatalf("attempts = %s\nwant       %s", got, want)
+	}
+}
+
+// An interruption while backing off at a later step pushes the end out by
+// that step, not the base.
+func TestBreakers_ExtensionUsesTheCurrentStep(t *testing.T) {
+	now := time.Unix(1_000_000, 0)
+	b := newBreakers()
+	b.now = func() time.Time { return now }
+	o := option{"spot", "m8a.large", "subnet-a"}
+	for range 3 { // 15m, 30m, then the 1h step
+		b.interrupt(o, "Server.SpotInstanceTermination")
+		now = b.interrupted[o].until
+	}
+	b.interrupt(o, "Server.SpotInstanceTermination") // round 4: 2h
+	now = now.Add(90 * time.Minute)
+	b.interrupt(o, "Server.SpotInstanceTermination")
+	if tr := b.interrupted[o]; tr.failures != 4 || !tr.until.Equal(now.Add(2*time.Hour)) {
+		t.Fatalf("%d failures, until now+%v; want 4, now+2h", tr.failures, tr.until.Sub(now))
+	}
+}
+
+// One option backing off for both reasons is reported once for each, told
+// apart by Kind, refusal first when they began together.
+func TestBreakers_ReportsBothKinds(t *testing.T) {
+	now := time.Unix(1_000_000, 0)
+	b := newBreakers()
+	b.now = func() time.Time { return now }
+	o := option{"spot", "m8a.large", "subnet-a"}
+	b.interrupt(o, "Server.SpotInstanceTermination")
+	b.fail(o, "InsufficientInstanceCapacity")
+	for range 20 { // map order varies; the report's must not
+		bs := (&Client{breakers: b}).Breakers()
+		if len(bs) != 2 || bs[0].Kind != BreakerInterruption || bs[1].Kind != BreakerRefusal ||
+			bs[0].Reason != "Server.SpotInstanceTermination" || bs[1].Reason != "InsufficientInstanceCapacity" {
+			t.Fatalf("breakers = %+v", bs)
+		}
+	}
+	if got := b.backoff(o); got != backingOffInterrupted {
+		t.Fatalf("backoff = %d, want interrupted (it outranks a refusal)", got)
 	}
 }
 

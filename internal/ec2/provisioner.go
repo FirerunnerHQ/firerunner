@@ -609,7 +609,7 @@ func (w *waiter) spotInterrupted(ip netip.Addr, s instanceState, why string) {
 		w.log.Warn("the runner's job fails at GitHub; re-run it from the run's page (Re-run failed jobs)")
 	}
 	if w.itype != "" && w.subnet != "" {
-		w.p.c.breakers.fail(option{config.MarketSpot, w.itype, w.subnet}, why)
+		w.p.c.breakers.interrupt(option{config.MarketSpot, w.itype, w.subnet}, why)
 	}
 	if w.p.o.Interrupted != nil {
 		w.p.o.Interrupted(w.runner, duringJob)
@@ -870,7 +870,9 @@ func (p *Provisioner) run(ctx context.Context, name string, img image, kind laun
 	backingOff := 0
 	var firstChoice option
 	for mi, market := range markets {
-		var ready, later []option
+		// Within a market: options not backing off, then refused ones, then
+		// interrupted ones (see breakers).
+		var ready, refused, interrupted []option
 		for ti, itype := range p.o.EC2.InstanceTypes {
 			subnets := p.o.EC2.Subnets
 			if market == config.MarketSpot {
@@ -881,15 +883,18 @@ func (p *Provisioner) run(ctx context.Context, name string, img image, kind laun
 			}
 			for _, subnet := range subnets {
 				o := option{market, itype, subnet}
-				if p.c.breakers.blocked(o) {
-					later = append(later, o)
-				} else {
+				switch p.c.breakers.backoff(o) {
+				case backingOffInterrupted:
+					interrupted = append(interrupted, o)
+				case backingOffRefused:
+					refused = append(refused, o)
+				default:
 					ready = append(ready, o)
 				}
 			}
 		}
-		backingOff += len(later)
-		walk = append(append(walk, ready...), later...)
+		backingOff += len(refused) + len(interrupted)
+		walk = append(append(append(walk, ready...), refused...), interrupted...)
 	}
 	if backingOff > 0 {
 		p.log.Info("launch options backing off; trying them last in their market", "runner", name, "backingOff", backingOff, "of", len(walk))
