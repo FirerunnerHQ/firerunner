@@ -574,8 +574,9 @@ type File struct {
 	Tiers   []Tier   `json:"tiers"`
 	// Reaper is the EC2 reaper's latest sweep, when one runs.
 	Reaper *Reaper `json:"reaper,omitempty"`
-	// EC2Breakers are the EC2 launch options backing off after a refusal,
-	// shared by every EC2 tier; launches try them last.
+	// EC2Breakers are the EC2 launch options backing off after a refusal or
+	// a spot interruption, shared by every EC2 tier; launches try them last.
+	// An option backing off for both is listed once for each.
 	EC2Breakers []Breaker `json:"ec2_breakers,omitempty"`
 	// CacheCredentials is the cache role's credentials file, when the
 	// daemon keeps one (--cache-role-arn).
@@ -690,7 +691,10 @@ type Breaker struct {
 	Type   string `json:"type"`
 	// Subnet is empty for a vCPU quota, which covers every subnet.
 	Subnet string `json:"subnet,omitempty"`
-	// Reason is the error code of the latest refusal.
+	// Kind is "refusal" (EC2 refused a launch) or "interruption" (AWS took a
+	// spot instance back); empty from a daemon before it was reported.
+	Kind string `json:"kind,omitempty"`
+	// Reason is the latest refusal's error code, or the interruption's.
 	Reason   string    `json:"reason"`
 	Failures int       `json:"failures"`
 	Since    time.Time `json:"since"`

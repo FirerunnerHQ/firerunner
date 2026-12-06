@@ -618,8 +618,12 @@ func renderStatusText(r StatusReport, w io.Writer) {
 				if b.Subnet != "" {
 					where = b.Subnet
 				}
+				reason := b.Reason
+				if b.Kind == "interruption" {
+					reason = "interrupted (" + b.Reason + ")"
+				}
 				fmt.Fprintf(w, "  %s %s in %s: %s, backoff round %d, back to its place in %s\n",
-					b.Market, b.Type, where, b.Reason, b.Failures, humanDuration(time.Until(b.Until).Truncate(time.Second)))
+					b.Market, b.Type, where, reason, b.Failures, humanDuration(time.Until(b.Until).Truncate(time.Second)))
 			}
 		}
 	}

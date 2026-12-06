@@ -85,10 +85,12 @@ type trip struct {
 	reason   string
 }
 
-// breakers remember the launch options EC2 refused lately, shared by every
-// tier of a Client: capacity and quota belong to the account, not to a tier.
-// A launch tries the options that are not backing off first, so a run of jobs
-// does not walk the same refusals one by one, each paying for the calls.
+// breakers remember the launch options EC2 refused lately, and the spot
+// options AWS took instances back from, shared by every tier of a Client:
+// capacity and quota belong to the account, not to a tier. A launch tries the
+// options that are not backing off first, so a run of jobs does not walk the
+// same refusals one by one, each paying for the calls. The map is bounded by
+// markets, types and subnets, so expired trips are kept, not pruned.
 type breakers struct {
 	mu   sync.Mutex
 	now  func() time.Time
@@ -102,22 +104,35 @@ func newBreakers() *breakers {
 	return &breakers{now: time.Now, open: map[option]*trip{}, interrupted: map[option]*trip{}}
 }
 
-// blocked reports whether the option, or its market and type in every
-// subnet, is backing off, after a refusal or an interruption.
-func (b *breakers) blocked(o option) bool {
+// How an option is backing off, in the order a launch's walk tries them
+// within a market: not at all, after a refusal, after an interruption. A
+// refused option costs one fail-fast call to try again; an interrupted one
+// may launch, then be taken back mid-job.
+const (
+	notBackingOff = iota
+	backingOffRefused
+	backingOffInterrupted
+)
+
+// backoff says how the option is backing off: after an interruption, or a
+// refusal of it or of its market and type in every subnet, or not at all.
+func (b *breakers) backoff(o option) int {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	now := b.now()
+	if t := b.interrupted[o]; t != nil && now.Before(t.until) {
+		return backingOffInterrupted
+	}
 	for _, k := range []option{o, {o.market, o.itype, ""}} {
 		if t := b.open[k]; t != nil && now.Before(t.until) {
-			return true
+			return backingOffRefused
 		}
 	}
-	if t := b.interrupted[o]; t != nil && now.Before(t.until) {
-		return true
-	}
-	return false
+	return notBackingOff
 }
+
+// blocked reports whether the option is backing off, for any reason.
+func (b *breakers) blocked(o option) bool { return b.backoff(o) != notBackingOff }
 
 // fail records a refusal of o and backs it off. Refusals while it backs off
 // (concurrent launches that chose it before it opened) do not count again:
@@ -168,12 +183,21 @@ func (b *breakers) succeeded(o option) {
 	delete(b.open, option{o.market, o.itype, ""})
 }
 
+// Kinds of Breaker. One option can back off for both at once, and is then
+// reported twice.
+const (
+	BreakerRefusal      = "refusal"
+	BreakerInterruption = "interruption"
+)
+
 // Breaker is one launch option backing off, as Client.Breakers reports it.
 type Breaker struct {
 	Market string
 	Type   string
 	// Subnet is empty for a quota: every subnet backs off.
-	Subnet   string
+	Subnet string
+	// Kind is BreakerRefusal or BreakerInterruption.
+	Kind     string
 	Reason   string
 	Failures int
 	Since    time.Time
@@ -187,19 +211,20 @@ func (c *Client) Breakers() []Breaker {
 	defer b.mu.Unlock()
 	now := b.now()
 	var out []Breaker
-	for _, m := range []map[option]*trip{b.open, b.interrupted} {
+	for kind, m := range map[string]map[option]*trip{BreakerRefusal: b.open, BreakerInterruption: b.interrupted} {
 		for o, t := range m {
 			if !now.Before(t.until) {
 				continue
 			}
-			out = append(out, Breaker{Market: o.market, Type: o.itype, Subnet: o.subnet, Reason: t.reason, Failures: t.failures, Since: t.since, Until: t.until})
+			out = append(out, Breaker{Market: o.market, Type: o.itype, Subnet: o.subnet, Kind: kind, Reason: t.reason, Failures: t.failures, Since: t.since, Until: t.until})
 		}
 	}
+	key := func(x Breaker) string { return x.Market + "\x00" + x.Type + "\x00" + x.Subnet + "\x00" + x.Kind }
 	sort.Slice(out, func(i, j int) bool {
 		if !out[i].Since.Equal(out[j].Since) {
 			return out[i].Since.Before(out[j].Since)
 		}
-		return out[i].Market+out[i].Type+out[i].Subnet < out[j].Market+out[j].Type+out[j].Subnet
+		return key(out[i]) < key(out[j])
 	})
 	return out
 }

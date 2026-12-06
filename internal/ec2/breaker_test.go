@@ -2,6 +2,7 @@ package ec2
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -150,12 +151,76 @@ func TestLaunch_InterruptedOptionStaysLastAfterALaunchThere(t *testing.T) {
 	h.f.mu.Lock()
 	h.f.attempts = nil
 	h.f.mu.Unlock()
-	// subnet-b's refusal backs it off too; with both backing off the walk
-	// keeps its order, so let subnet-b's pass first.
-	h.p.c.breakers.succeeded(option{config.MarketSpot, "c8a.xlarge", "subnet-b"})
+	// Both back off now: subnet-b refused, subnet-a interrupted. The refused
+	// one comes first, though subnet-a launched since.
 	launchOnce(t, h, "runner-2")
 	if got, want := h.f.attemptLog(), "c8a.xlarge/subnet-b/spot"; got != want {
 		t.Fatalf("attempts after a launch on the interrupted option = %s, want %s", got, want)
+	}
+}
+
+// Within a market a launch tries options not backing off, then refused ones,
+// then interrupted ones, whatever their configured order.
+func TestLaunch_RefusedOptionsComeBeforeInterruptedOnes(t *testing.T) {
+	h := newHarness(t, func(o *Options) {
+		o.EC2.Market = config.MarketSpotThenOnDemand
+		o.EC2.InstanceTypes = []string{"c8a.xlarge", "c7a.xlarge"}
+	})
+	b := h.p.c.breakers
+	b.interrupt(option{config.MarketSpot, "c8a.xlarge", "subnet-a"}, "Server.SpotInstanceTermination")
+	b.fail(option{config.MarketSpot, "c8a.xlarge", "subnet-b"}, "InsufficientInstanceCapacity")
+	b.fail(option{config.MarketSpot, "c7a.xlarge", "subnet-a"}, "InsufficientInstanceCapacity")
+	h.f.runErrs["*/*/spot"] = apiErr("InsufficientInstanceCapacity")
+	launchOnce(t, h, "runner-1")
+	want := strings.Join([]string{
+		"c7a.xlarge/subnet-b/spot", // not backing off
+		"c8a.xlarge/subnet-b/spot", // refused, in configured order
+		"c7a.xlarge/subnet-a/spot",
+		"c8a.xlarge/subnet-a/spot", // interrupted, last in its market
+		"c8a.xlarge/subnet-a/on-demand",
+	}, " ")
+	if got := h.f.attemptLog(); got != want {
+		t.Fatalf("attempts = %s\nwant       %s", got, want)
+	}
+}
+
+// An interruption while backing off at a later step pushes the end out by
+// that step, not the base.
+func TestBreakers_ExtensionUsesTheCurrentStep(t *testing.T) {
+	now := time.Unix(1_000_000, 0)
+	b := newBreakers()
+	b.now = func() time.Time { return now }
+	o := option{"spot", "m8a.large", "subnet-a"}
+	for range 3 { // 15m, 30m, then the 1h step
+		b.interrupt(o, "Server.SpotInstanceTermination")
+		now = b.interrupted[o].until
+	}
+	b.interrupt(o, "Server.SpotInstanceTermination") // round 4: 2h
+	now = now.Add(90 * time.Minute)
+	b.interrupt(o, "Server.SpotInstanceTermination")
+	if tr := b.interrupted[o]; tr.failures != 4 || !tr.until.Equal(now.Add(2*time.Hour)) {
+		t.Fatalf("%d failures, until now+%v; want 4, now+2h", tr.failures, tr.until.Sub(now))
+	}
+}
+
+// One option backing off for both reasons is reported once for each, told
+// apart by Kind, refusal first when they began together.
+func TestBreakers_ReportsBothKinds(t *testing.T) {
+	now := time.Unix(1_000_000, 0)
+	b := newBreakers()
+	b.now = func() time.Time { return now }
+	o := option{"spot", "m8a.large", "subnet-a"}
+	b.interrupt(o, "Server.SpotInstanceTermination")
+	b.fail(o, "InsufficientInstanceCapacity")
+	for range 20 { // map order varies; the report's must not
+		bs := (&Client{breakers: b}).Breakers()
+		if len(bs) != 2 || bs[0].Kind != BreakerInterruption || bs[1].Kind != BreakerRefusal ||
+			bs[0].Reason != "Server.SpotInstanceTermination" || bs[1].Reason != "InsufficientInstanceCapacity" {
+			t.Fatalf("breakers = %+v", bs)
+		}
+	}
+	if got := b.backoff(o); got != backingOffInterrupted {
+		t.Fatalf("backoff = %d, want interrupted (it outranks a refusal)", got)
 	}
 }
 

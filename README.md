@@ -1121,8 +1121,9 @@ it stays quiet for 30 min. Launches meeting the same refusal at once count as
 one. Launches try backing-off options after the others in their market rather
 than not at all: spot still comes before on-demand, and a backoff never fails
 a job by itself. `firerunner status` lists them under
-"EC2 launch options backing off" (`ec2_breakers` in `--json`, which may
-include ones that expired since the daemon last wrote it). Each tier's
+"EC2 launch options backing off" (`ec2_breakers` in `--json`, `kind:
+refusal`, which may include ones that expired since the daemon last wrote
+it). Each tier's
 instances placed off its first choice are counted by what differed: market,
 type or subnet (`fallbacks`).
 
@@ -1142,9 +1143,14 @@ step. Unlike a refusal's, a launch that succeeds there does not end it. AWS
 taking capacity back is not a lack of it, so the next launch there usually
 succeeds and is then taken back. On one deployment, a launch 1 to 5 minutes
 after an interruption on its option was taken back 24% of the time, against 4%
-after 4 hours. Such an option still comes before on-demand, as a refused one
-does. An interruption is not a runner failure, so the tier does not back off. GitHub marks a job that had started failed, as for any
-runner lost mid-job. Re-run it from the workflow run's page with **Re-run
+after 4 hours. Within its market, a launch tries an interrupted option after
+the refused ones, and before on-demand. `status` lists it among the options
+backing off, as "interrupted" (`kind: interruption` in `ec2_breakers`; an
+option backing off for both reasons is listed once for each).
+
+An interruption is not a runner failure, so the tier does not back off.
+GitHub marks a job that had started failed, as for any runner lost mid-job.
+Re-run it from the workflow run's page with **Re-run
 failed jobs** (or `gh run rerun RUN_ID --failed`), and it gets a new runner. The
 daemon's "job started" log line for the runner's name gives the job's
 `repository`, `runId` and `jobId`.
