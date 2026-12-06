@@ -71,6 +71,94 @@ func TestBreakers_QuietOptionStartsOver(t *testing.T) {
 	}
 }
 
+// An interruption backs its option off from interruptBase, doubling with each
+// one after a backoff ended up to interruptMax; a successful launch there
+// does not end it, as it does a refusal's.
+func TestBreakers_InterruptionBacksOffLongerAndOutlastsASuccess(t *testing.T) {
+	now := time.Unix(1_000_000, 0)
+	b := newBreakers()
+	b.now = func() time.Time { return now }
+	o := option{"spot", "m8a.large", "subnet-a"}
+	for i, want := range []time.Duration{15 * time.Minute, 30 * time.Minute, time.Hour, 2 * time.Hour, 2 * time.Hour} {
+		if i > 0 {
+			now = b.interrupted[o].until // taken back again once the last backoff ended
+		}
+		b.interrupt(o, "Server.SpotInstanceTermination")
+		if got := b.interrupted[o].until.Sub(now); got != want {
+			t.Fatalf("interruption %d: backs off %v, want %v", i+1, got, want)
+		}
+	}
+	b.succeeded(o) // a launch there worked
+	if !b.blocked(o) {
+		t.Fatal("a successful launch ended an interruption's backoff")
+	}
+	if bs := (&Client{breakers: b}).Breakers(); len(bs) != 1 || bs[0].Reason != "Server.SpotInstanceTermination" || bs[0].Failures != 5 {
+		t.Fatalf("breakers = %+v, want the interruption", bs)
+	}
+	now = now.Add(2 * time.Hour)
+	if b.blocked(o) {
+		t.Fatal("still blocked once the backoff passed")
+	}
+	now = now.Add(interruptQuiet + time.Second) // quiet: starts over
+	b.interrupt(o, "Server.SpotInstanceTermination")
+	if got := b.interrupted[o].until.Sub(now); got != interruptBase {
+		t.Fatalf("after a quiet spell an interruption backs off %v, want %v", got, interruptBase)
+	}
+}
+
+// Interruptions while an option backs off (AWS takes several back at once,
+// or keeps taking them) count once, but push the end out by the current step.
+func TestBreakers_InterruptionsWhileBackingOffExtendWithoutDoubling(t *testing.T) {
+	start := time.Unix(1_000_000, 0)
+	now := start
+	b := newBreakers()
+	b.now = func() time.Time { return now }
+	o := option{"spot", "m8a.large", "subnet-a"}
+	for range 4 { // a batch
+		b.interrupt(o, "Server.SpotInstanceTermination")
+	}
+	if tr := b.interrupted[o]; tr.failures != 1 || tr.until.Sub(start) != interruptBase {
+		t.Fatalf("after a batch: %d failures, backoff %v; want 1, %v", tr.failures, tr.until.Sub(start), interruptBase)
+	}
+	now = start.Add(10 * time.Minute)
+	b.interrupt(o, "Server.SpotInstanceTermination")
+	if tr := b.interrupted[o]; tr.failures != 1 || !tr.until.Equal(now.Add(interruptBase)) {
+		t.Fatalf("10 minutes in: %d failures, until +%v; want 1, until 10m+%v", tr.failures, tr.until.Sub(start), interruptBase)
+	}
+	// A refusal while backing off keeps its end: it is only a launch that
+	// chose the option before it opened.
+	b.fail(o, "InsufficientInstanceCapacity")
+	until := b.open[o].until
+	now = now.Add(10 * time.Second)
+	b.fail(o, "InsufficientInstanceCapacity")
+	if !b.open[o].until.Equal(until) {
+		t.Fatalf("a refusal while backing off moved its end from %v to %v", until, b.open[o].until)
+	}
+}
+
+// After an interruption, launches try the option last even once one has
+// launched there.
+func TestLaunch_InterruptedOptionStaysLastAfterALaunchThere(t *testing.T) {
+	h := newHarness(t, func(o *Options) {
+		o.EC2.Market = config.MarketSpot
+		o.EC2.InstanceTypes = []string{"c8a.xlarge"}
+	})
+	h.p.c.breakers.interrupt(option{config.MarketSpot, "c8a.xlarge", "subnet-a"}, "Server.SpotInstanceTermination")
+	h.f.runErrs["c8a.xlarge/subnet-b/*"] = apiErr("InsufficientInstanceCapacity")
+	launchOnce(t, h, "runner-1") // subnet-b refused, so it lands on subnet-a
+	delete(h.f.runErrs, "c8a.xlarge/subnet-b/*")
+	h.f.mu.Lock()
+	h.f.attempts = nil
+	h.f.mu.Unlock()
+	// subnet-b's refusal backs it off too; with both backing off the walk
+	// keeps its order, so let subnet-b's pass first.
+	h.p.c.breakers.succeeded(option{config.MarketSpot, "c8a.xlarge", "subnet-b"})
+	launchOnce(t, h, "runner-2")
+	if got, want := h.f.attemptLog(), "c8a.xlarge/subnet-b/spot"; got != want {
+		t.Fatalf("attempts after a launch on the interrupted option = %s, want %s", got, want)
+	}
+}
+
 func TestLaunch_BackingOffSpotStillComesBeforeOnDemand(t *testing.T) {
 	h := newHarness(t, func(o *Options) { o.EC2.Market = config.MarketSpotThenOnDemand })
 	for _, s := range []string{"subnet-a", "subnet-b"} {

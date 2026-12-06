@@ -128,6 +128,14 @@ func TestLaunch_SpotInterruption(t *testing.T) {
 			if len(bs) != 1 || bs[0].Market != "spot" || bs[0].Type != inst.itype || bs[0].Subnet != inst.subnet || bs[0].Reason != "Server.SpotInstanceTermination" {
 				t.Fatalf("breakers = %+v, want the interrupted option", bs)
 			}
+			// The interruption's backoff, which a launch there does not end.
+			if d := bs[0].Until.Sub(bs[0].Since); d != interruptBase {
+				t.Fatalf("backs off %v, want an interruption's %v", d, interruptBase)
+			}
+			h.p.c.breakers.succeeded(option{config.MarketSpot, inst.itype, inst.subnet})
+			if len(h.p.c.Breakers()) != 1 {
+				t.Fatal("a launch on the interrupted option ended its backoff")
+			}
 		})
 	}
 }

@@ -609,7 +609,7 @@ func (w *waiter) spotInterrupted(ip netip.Addr, s instanceState, why string) {
 		w.log.Warn("the runner's job fails at GitHub; re-run it from the run's page (Re-run failed jobs)")
 	}
 	if w.itype != "" && w.subnet != "" {
-		w.p.c.breakers.fail(option{config.MarketSpot, w.itype, w.subnet}, why)
+		w.p.c.breakers.interrupt(option{config.MarketSpot, w.itype, w.subnet}, why)
 	}
 	if w.p.o.Interrupted != nil {
 		w.p.o.Interrupted(w.runner, duringJob)
