@@ -8,6 +8,26 @@ and this project adheres to
 
 ## [Unreleased]
 
+## [0.1.38] - 2026-12-06
+
+### Added
+
+- With `--rerun-interrupted`, firerunner now checks each tenant's own App installation for Actions: write when the tenant starts, and then from time to time. Before, only the install's own installation was checked, so a tenant whose installation had not accepted the permission found out only when an interrupted job's re-run was refused.
+  - `firerunner status` names such a tenant, and `firerunner doctor` warns about it (`tenant-reruns`).
+  - Once the installation accepts the permission, the warning clears within 10 minutes.
+
+### Changed
+
+- A scale set drift that lasts, such as GitHub listing more runners than firerunner tracks, is no longer logged every 10 seconds.
+  - firerunner logs it when it starts or changes, again every 10 minutes while it lasts (with how long it has lasted), and once at Info when it clears.
+  - `firerunner status` and `doctor` still show the current drift.
+
+### Fixed
+
+- A tenant's machines left by a daemon that crashed are now ended even when no daemon serves that tenant again. Before, an idle hot runner could keep running, and being billed, indefinitely.
+  - While a daemon holds a tenant but serves none of its tiers, its reaper still sweeps. That covers a tenant none of whose tiers is within its limits, and one between the tries of a start that fails, such as after its App installation was suspended.
+  - With no scale set to ask, the reaper deregisters no runner, so a machine ends at the tenant's lifetime, or at once while the tenant is suspended.
+
 ## [0.1.37] - 2026-11-30
 
 ### Added
@@ -906,7 +926,8 @@ separately.
 - `firerunner migrate`, which opens a pull request moving a repository's jobs
   onto firerunner.
 
-[Unreleased]: https://github.com/FirerunnerHQ/firerunner/compare/v0.1.37...HEAD
+[Unreleased]: https://github.com/FirerunnerHQ/firerunner/compare/v0.1.38...HEAD
+[0.1.38]: https://github.com/FirerunnerHQ/firerunner/releases/tag/v0.1.38
 [0.1.37]: https://github.com/FirerunnerHQ/firerunner/releases/tag/v0.1.37
 [0.1.36]: https://github.com/FirerunnerHQ/firerunner/releases/tag/v0.1.36
 [0.1.35]: https://github.com/FirerunnerHQ/firerunner/releases/tag/v0.1.35
