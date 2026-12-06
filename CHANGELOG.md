@@ -8,6 +8,15 @@ and this project adheres to
 
 ## [Unreleased]
 
+## [0.1.39] - 2026-12-06
+
+### Changed
+
+- A spot option (type and subnet) that AWS took an instance back from now backs off for 15 minutes, doubling up to 2 hours while interruptions keep coming, instead of 30 seconds. A successful launch there no longer ends the backoff.
+  - Before, the next launch there usually succeeded, cleared it, and was taken back in turn.
+  - On one deployment, a launch 1 to 5 minutes after an interruption on its option was taken back 24% of the time, against 4% after 4 hours.
+  - Such options are still tried, after the others in their market and before on-demand.
+
 ## [0.1.38] - 2026-12-06
 
 ### Added
@@ -926,7 +935,8 @@ separately.
 - `firerunner migrate`, which opens a pull request moving a repository's jobs
   onto firerunner.
 
-[Unreleased]: https://github.com/FirerunnerHQ/firerunner/compare/v0.1.38...HEAD
+[Unreleased]: https://github.com/FirerunnerHQ/firerunner/compare/v0.1.39...HEAD
+[0.1.39]: https://github.com/FirerunnerHQ/firerunner/releases/tag/v0.1.39
 [0.1.38]: https://github.com/FirerunnerHQ/firerunner/releases/tag/v0.1.38
 [0.1.37]: https://github.com/FirerunnerHQ/firerunner/releases/tag/v0.1.37
 [0.1.36]: https://github.com/FirerunnerHQ/firerunner/releases/tag/v0.1.36
