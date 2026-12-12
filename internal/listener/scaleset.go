@@ -164,9 +164,26 @@ func New(ctx context.Context, cfg Config, owner string) (*ScaleSet, error) {
 		return nil, err
 	}
 
+	// Sessions open on a client that a stale admin token replaces: see
+	// isStaleAdminToken.
+	sessions := &renewable[*scaleset.Client]{
+		cur: sessionClient,
+		make: func() (*scaleset.Client, error) {
+			c, err := newClient(cfg)
+			if err != nil {
+				return nil, err
+			}
+			c.SetSystemInfo(systemInfo(cfg, id))
+			return c, nil
+		},
+		log: cfg.Logger,
+	}
+
 	var first session
 	if !cfg.WaitForSession {
-		sess, err := openSessionWithRetry(ctx, sessionClient, id, owner, false, cfg.Logger)
+		sess, err := renewOnStaleToken(ctx, sessions, func(ctx context.Context, c *scaleset.Client) (*scaleset.MessageSessionClient, error) {
+			return openSessionWithRetry(ctx, c, id, owner, false, cfg.Logger)
+		})
 		if err != nil {
 			if !reused {
 				// Best-effort cleanup of the scale set we just created.
@@ -195,20 +212,6 @@ func New(ctx context.Context, cfg Config, owner string) (*ScaleSet, error) {
 		return c, nil
 	})
 	s.jitClients.seed(client)
-	// Sessions reopen on a client that a stale admin token replaces: see
-	// isStaleAdminToken.
-	sessions := &renewable[*scaleset.Client]{
-		cur: sessionClient,
-		make: func() (*scaleset.Client, error) {
-			c, err := newClient(cfg)
-			if err != nil {
-				return nil, err
-			}
-			c.SetSystemInfo(systemInfo(cfg, id))
-			return c, nil
-		},
-		log: cfg.Logger,
-	}
 	s.open = func(ctx context.Context) (session, error) {
 		return renewOnStaleToken(ctx, sessions, func(ctx context.Context, c *scaleset.Client) (session, error) {
 			sess, err := openSessionWithRetry(ctx, c, id, owner, cfg.WaitForSession, cfg.Logger)
@@ -246,30 +249,41 @@ func (r *renewable[C]) get() C {
 }
 
 // renew replaces old with a fresh client, unless another caller already
-// has. If a client cannot be made, old stays and the next failure tries again.
-func (r *renewable[C]) renew(old C, cause error) {
+// has, and returns the current client. If a client cannot be made, old stays
+// and the next failure tries again.
+func (r *renewable[C]) renew(old C, cause error) C {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.cur != old {
-		return
+		return r.cur
 	}
 	c, err := r.make()
 	if err != nil {
 		r.log.Error("cannot replace the session client after its admin token was rejected", "err", err)
-		return
+		return r.cur
 	}
 	r.cur = c
-	r.log.Warn("the Actions service rejected the session client's admin token; the next attempt uses a fresh client", "err", cause)
+	r.log.Warn("the Actions service rejected the session client's admin token; retrying on a fresh client", "err", cause)
+	return c
 }
 
-// renewOnStaleToken runs open on the current client, and replaces that
-// client when the Actions service rejected its admin token, so the caller's
-// next attempt exchanges the credentials for a new one.
+// renewOnStaleToken runs open on the current client. When the Actions
+// service rejected that client's admin token, it replaces the client and
+// runs open once more on the fresh one, which exchanges the credentials for
+// a new token. A fresh token rejected too is returned, for the caller to
+// retry with its backoff.
 func renewOnStaleToken[C comparable, S any](ctx context.Context, r *renewable[C], open func(context.Context, C) (S, error)) (S, error) {
 	c := r.get()
 	sess, err := open(ctx, c)
-	if isStaleAdminToken(err) {
-		r.renew(c, err)
+	if !isStaleAdminToken(err) || ctx.Err() != nil {
+		return sess, err
+	}
+	fresh := r.renew(c, err)
+	if fresh == c {
+		return sess, err
+	}
+	if sess, err = open(ctx, fresh); isStaleAdminToken(err) {
+		r.log.Error("the Actions service rejected a freshly exchanged admin token too; retrying with backoff", "err", err)
 	}
 	return sess, err
 }
@@ -776,8 +790,9 @@ func isFatal(err error) bool {
 }
 
 // isStaleAdminToken reports whether the Actions service rejected the admin
-// token a request carried (401, InvalidTokenException), as opposed to GitHub
-// rejecting the credentials that token is exchanged for. actions/scaleset
+// token a request carried with a 401 (as InvalidTokenException on
+// 2026-12-12), as opposed to GitHub rejecting the credentials that token is
+// exchanged for. actions/scaleset
 // caches the token until a minute before its expiry and cannot be told to
 // drop it, so a token revoked earlier fails every retry on the same client;
 // on 2026-12-12 one tier stopped taking jobs for six hours that way. A failed
@@ -1150,9 +1165,15 @@ func (j *JITSource) Generate(ctx context.Context, _ core.RunnerSpec) (name, jitC
 	if err != nil {
 		return "", "", fmt.Errorf("generate JIT config: %w", err)
 	}
-	defer j.clients.put(c)
 	name = j.namePrefix + "-" + randSuffix()
 	cfg, err := c.GenerateJitRunnerConfig(ctx, &scaleset.RunnerScaleSetJitRunnerSetting{Name: name}, j.scaleSetID)
+	if isStaleAdminToken(err) {
+		// Its cached admin token would fail every later call too; the pool
+		// makes a fresh client in its place.
+		j.clients.discard()
+	} else {
+		j.clients.put(c)
+	}
 	if err != nil {
 		return "", "", fmt.Errorf("generate JIT config: %w", err)
 	}
@@ -1235,6 +1256,20 @@ func (p *clientPool) seed(c jitClient) {
 
 // put returns a client the pool handed out.
 func (p *clientPool) put(c jitClient) { p.idle <- c }
+
+// discard replaces a client the pool handed out with a fresh one, so a get
+// waiting for an idle client is not left waiting. If none can be made, the
+// slot is freed for a later get to make one.
+func (p *clientPool) discard() {
+	c, err := p.make()
+	if err != nil {
+		p.mu.Lock()
+		p.created--
+		p.mu.Unlock()
+		return
+	}
+	p.put(c)
+}
 
 // NamePrefix is how every runner name this source generates begins.
 func (j *JITSource) NamePrefix() string { return j.namePrefix + "-" }
