@@ -3,6 +3,7 @@ package listener
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"os/exec"
@@ -281,7 +282,7 @@ func TestReconnect_FatalErrorStopsOnlyThatTier(t *testing.T) {
 
 	trA := health.NewTracker("a")
 	oA := &opener{results: []openResult{
-		{err: errors.New(`request POST https://api.github.com/.../sessions failed(status="401 Unauthorized"): bad credentials`)},
+		{err: exchangeErr},
 	}}
 	a := startTier(ctx, testScaleSet("a", newFakeSession(0, true), oA, trA), 4)
 	firstB := newFakeSession(0, false)
@@ -405,6 +406,115 @@ func TestIsFatal(t *testing.T) {
 	}
 	if isFatal(nil) {
 		t.Error("isFatal(nil) = true")
+	}
+}
+
+// staleTokenErr and exchangeErr are the errors actions/scaleset v0.5.0
+// returns when opening a session: the broker rejecting the cached admin token
+// (as on 2026-12-12), and GitHub rejecting the credentials on the exchange
+// for a new one.
+var (
+	staleTokenErr = fmt.Errorf(`failed to create message session: failed to do the session request: %w: request POST https://broker.actions.githubusercontent.com/rest/_apis/runtime/runnerscalesets/1/sessions?api-version=6.0-preview failed(status="401 Unauthorized"): unexpected status code 401 Unauthorized: InvalidTokenException: Invalid token`, scaleset.UnauthorizedError)
+	exchangeErr   = fmt.Errorf(`failed to create message session: failed to do the session request: failed to create new actions service request: failed to issue update token if needed: failed to get runner registration token on refresh: %w: request POST https://api.github.com/orgs/o/actions/runners/registration-token failed(status="401 Unauthorized"): failed to get runner registration token (401 Unauthorized): : Bad credentials`, scaleset.UnauthorizedError)
+)
+
+func TestIsStaleAdminToken(t *testing.T) {
+	cases := []struct {
+		name  string
+		err   error
+		stale bool
+	}{
+		{"broker rejects the cached token", staleTokenErr, true},
+		{"GitHub rejects the credentials", exchangeErr, false},
+		{"a 401 the library did not classify", errors.New(`failed(status="401 Unauthorized"): bad credentials`), false},
+		{"another error", errors.New(`failed(status="503 Service Unavailable")`), false},
+		{"nil", nil, false},
+	}
+	for _, c := range cases {
+		if got := isStaleAdminToken(c.err); got != c.stale {
+			t.Errorf("%s: isStaleAdminToken = %v, want %v", c.name, got, c.stale)
+		}
+	}
+	if !isFatal(errors.New(`failed(status="401 Unauthorized"): bad credentials`)) {
+		t.Error("isFatal(a 401 the library did not classify) = false")
+	}
+	if isFatal(staleTokenErr) {
+		t.Error("isFatal(stale admin token) = true: a fresh client fixes it")
+	}
+	if !isFatal(exchangeErr) {
+		t.Error("isFatal(rejected credentials) = false")
+	}
+}
+
+func TestRenewOnStaleToken(t *testing.T) {
+	made := 0
+	r := &renewable[int]{cur: 1, make: func() (int, error) { made++; return 1 + made, nil }, log: testLogger()}
+	var used []int
+	// open runs one renewOnStaleToken whose attempts fail with errs in turn.
+	open := func(errs ...error) error {
+		_, err := renewOnStaleToken(context.Background(), r, func(_ context.Context, c int) (struct{}, error) {
+			used = append(used, c)
+			e := errs[0]
+			errs = errs[1:]
+			return struct{}{}, e
+		})
+		return err
+	}
+	open(exchangeErr) // credentials: a new client would fail the same way
+	open(errors.New("dial tcp: i/o timeout"))
+	open(nil)
+	if made != 0 || fmt.Sprint(used) != "[1 1 1]" {
+		t.Fatalf("clients used %v, made %d, without a stale token; want [1 1 1], 0", used, made)
+	}
+
+	// Client 1's token is stale: replaced by client 2, retried at once.
+	used = nil
+	if err := open(staleTokenErr, nil); err != nil || fmt.Sprint(used) != "[1 2]" || made != 1 {
+		t.Fatalf("stale token: err %v, clients used %v, made %d; want nil, [1 2], 1", err, used, made)
+	}
+	// The fresh token is rejected too: returned for the caller's backoff,
+	// after one retry, not a loop.
+	used = nil
+	if err := open(staleTokenErr, staleTokenErr); !isStaleAdminToken(err) || fmt.Sprint(used) != "[2 3]" {
+		t.Fatalf("fresh token rejected: err %v, clients used %v; want the stale error, [2 3]", err, used)
+	}
+
+	// Only the client that failed is replaced: a caller that saw a stale
+	// token on an older client does not discard a newer one.
+	if c := r.renew(1, staleTokenErr); c != 3 || made != 2 {
+		t.Fatalf("renewing a replaced client gave %d (made %d), want 3 (2)", c, made)
+	}
+
+	// A client that cannot be made leaves the current one, and no retry.
+	r.make = func() (int, error) { return 0, errors.New("no key") }
+	used = nil
+	if err := open(staleTokenErr); !isStaleAdminToken(err) || fmt.Sprint(used) != "[3]" || r.get() != 3 {
+		t.Fatalf("failed make: err %v, clients used %v, current %d; want the stale error, [3], 3", err, used, r.get())
+	}
+}
+
+func TestReconnect_StaleAdminTokenKeepsReconnecting(t *testing.T) {
+	// The broker rejects the session client's admin token. Before the fix
+	// this stopped the tier for good (2026-12-12); now Run keeps trying, on
+	// a fresh client, and reconnects once a token is accepted.
+	fastReconnect(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	tr := health.NewTracker("a")
+	next := newFakeSession(0, false)
+	o := &opener{results: []openResult{{err: staleTokenErr}, {err: staleTokenErr}, {sess: next}}}
+	a := startTier(ctx, testScaleSet("a", newFakeSession(0, true), o, tr), 4)
+
+	eventually(t, "the tier to reconnect", func() bool { return o.opened() == 1 })
+	next.msgs <- message(1, 1)
+	eventually(t, "a launch on the new session", func() bool { l, _ := a.prov.counts(); return l == 1 })
+	select {
+	case err := <-a.done:
+		t.Fatalf("Run stopped on a stale admin token: %v", err)
+	default:
+	}
+	if s := tr.Snapshot(); s.State != health.Connected {
+		t.Fatalf("health = %+v, want connected", s)
 	}
 }
 
