@@ -8,6 +8,19 @@ and this project adheres to
 
 ## [Unreleased]
 
+## [0.1.40] - 2026-12-12
+
+### Fixed
+
+- A tier no longer stops taking jobs for good when GitHub's Actions service
+  rejects its cached admin token (`401 InvalidTokenException`) when the tier
+  opens or reopens its message session. firerunner replaces that client, which
+  fetches a fresh token, and retries once at once. If the fresh token is
+  rejected too, it logs an error and keeps reconnecting with backoff. JIT
+  config generation drops a client whose token was rejected the same way.
+  Credentials GitHub itself rejects still stop the tier. Before, the tier
+  stayed `failed` until the daemon restarted, and its jobs queued.
+
 ## [0.1.39] - 2026-12-06
 
 ### Changed
@@ -935,7 +948,8 @@ separately.
 - `firerunner migrate`, which opens a pull request moving a repository's jobs
   onto firerunner.
 
-[Unreleased]: https://github.com/FirerunnerHQ/firerunner/compare/v0.1.39...HEAD
+[Unreleased]: https://github.com/FirerunnerHQ/firerunner/compare/v0.1.40...HEAD
+[0.1.40]: https://github.com/FirerunnerHQ/firerunner/releases/tag/v0.1.40
 [0.1.39]: https://github.com/FirerunnerHQ/firerunner/releases/tag/v0.1.39
 [0.1.38]: https://github.com/FirerunnerHQ/firerunner/releases/tag/v0.1.38
 [0.1.37]: https://github.com/FirerunnerHQ/firerunner/releases/tag/v0.1.37
