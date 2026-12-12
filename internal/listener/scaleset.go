@@ -195,21 +195,83 @@ func New(ctx context.Context, cfg Config, owner string) (*ScaleSet, error) {
 		return c, nil
 	})
 	s.jitClients.seed(client)
+	// Sessions reopen on a client that a stale admin token replaces: see
+	// isStaleAdminToken.
+	sessions := &renewable[*scaleset.Client]{
+		cur: sessionClient,
+		make: func() (*scaleset.Client, error) {
+			c, err := newClient(cfg)
+			if err != nil {
+				return nil, err
+			}
+			c.SetSystemInfo(systemInfo(cfg, id))
+			return c, nil
+		},
+		log: cfg.Logger,
+	}
 	s.open = func(ctx context.Context) (session, error) {
-		sess, err := openSessionWithRetry(ctx, sessionClient, id, owner, cfg.WaitForSession, cfg.Logger)
-		if err != nil {
-			return nil, err
-		}
-		return sess, nil
+		return renewOnStaleToken(ctx, sessions, func(ctx context.Context, c *scaleset.Client) (session, error) {
+			sess, err := openSessionWithRetry(ctx, c, id, owner, cfg.WaitForSession, cfg.Logger)
+			if err != nil {
+				return nil, err
+			}
+			return sess, nil
+		})
 	}
 	s.tryOpen = func(ctx context.Context) (session, error) {
-		sess, err := sessionClient.MessageSessionClient(ctx, id, owner)
-		if err != nil {
-			return nil, err
-		}
-		return sess, nil
+		return renewOnStaleToken(ctx, sessions, func(ctx context.Context, c *scaleset.Client) (session, error) {
+			sess, err := c.MessageSessionClient(ctx, id, owner)
+			if err != nil {
+				return nil, err
+			}
+			return sess, nil
+		})
 	}
 	return s, nil
+}
+
+// renewable holds a client that is replaced by a fresh one when the Actions
+// service rejects the admin token it caches.
+type renewable[C comparable] struct {
+	mu   sync.Mutex
+	cur  C
+	make func() (C, error)
+	log  *slog.Logger
+}
+
+func (r *renewable[C]) get() C {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.cur
+}
+
+// renew replaces old with a fresh client, unless another caller already
+// has. If a client cannot be made, old stays and the next failure tries again.
+func (r *renewable[C]) renew(old C, cause error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.cur != old {
+		return
+	}
+	c, err := r.make()
+	if err != nil {
+		r.log.Error("cannot replace the session client after its admin token was rejected", "err", err)
+		return
+	}
+	r.cur = c
+	r.log.Warn("the Actions service rejected the session client's admin token; the next attempt uses a fresh client", "err", cause)
+}
+
+// renewOnStaleToken runs open on the current client, and replaces that
+// client when the Actions service rejected its admin token, so the caller's
+// next attempt exchanges the credentials for a new one.
+func renewOnStaleToken[C comparable, S any](ctx context.Context, r *renewable[C], open func(context.Context, C) (S, error)) (S, error) {
+	c := r.get()
+	sess, err := open(ctx, c)
+	if isStaleAdminToken(err) {
+		r.renew(c, err)
+	}
+	return sess, err
 }
 
 // TryOpenSession opens the scale set's message session, once: false if
@@ -695,9 +757,10 @@ func jobAssignedAttrs(b scaleset.JobMessageBase) []any {
 
 // isFatal reports whether a session error is one retrying cannot fix: GitHub
 // rejected the credentials (401/403). The library reports status only in the
-// error text. A 403 for rate limiting is transient, not fatal.
+// error text. A 403 for rate limiting is transient, not fatal, and so is a
+// stale admin token, which a fresh client replaces.
 func isFatal(err error) bool {
-	if err == nil {
+	if err == nil || isStaleAdminToken(err) {
 		return false
 	}
 	msg := strings.ToLower(err.Error())
@@ -710,6 +773,20 @@ func isFatal(err error) bool {
 		}
 	}
 	return false
+}
+
+// isStaleAdminToken reports whether the Actions service rejected the admin
+// token a request carried (401, InvalidTokenException), as opposed to GitHub
+// rejecting the credentials that token is exchanged for. actions/scaleset
+// caches the token until a minute before its expiry and cannot be told to
+// drop it, so a token revoked earlier fails every retry on the same client;
+// on 2026-12-12 one tier stopped taking jobs for six hours that way. A failed
+// exchange carries the library's "failed to issue update token" prefix.
+func isStaleAdminToken(err error) bool {
+	if err == nil || !errors.Is(err, scaleset.UnauthorizedError) {
+		return false
+	}
+	return !strings.Contains(err.Error(), "failed to issue update token")
 }
 
 // isScaleSetGone reports whether opening a session failed because GitHub no
